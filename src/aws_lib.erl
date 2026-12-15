@@ -471,9 +471,9 @@ do_refresh_credentials(State0) ->
     % Get or detect region
     {Region, State1} =
         case State0#aws_state.config of
-            #aws_config{region = undefined} ->
-                {ok, R, _} = aws_lib_config:region(#aws_config{}),
-                {R, State0#aws_state{config = #aws_config{region = R}}};
+            #aws_config{region = undefined} = Config0 ->
+                {ok, R, Config1} = aws_lib_config:region(Config0),
+                {R, State0#aws_state{config = Config1#aws_config{region = R}}};
             #aws_config{region = R} ->
                 {R, State0}
         end,
@@ -619,11 +619,11 @@ instance_volumes(State0 = #aws_state{config = Config0}) ->
             Path =
                 "/?Action=DescribeVolumes&Filter.1.Name=attachment.instance-id&Filter.1.Value.1=" ++
                     InstanceId ++ "&Version=2016-11-15",
-            case aws_lib:api_get_request("ec2", Path, State0) of
-                {ok, Response, _State1} ->
+            case aws_lib:api_get_request("ec2", Path, State0#aws_state{config = Config1}) of
+                {ok, Response, State1} ->
                     case parse_volumes_response(Response) of
                         {ok, Volumes} ->
-                            {ok, Volumes, State0#aws_state{config = Config1}};
+                            {ok, Volumes, State1};
                         Error ->
                             Error
                     end;
