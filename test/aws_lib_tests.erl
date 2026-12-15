@@ -149,6 +149,25 @@ gun_open_opts_transport_test_() ->
         end}
     ].
 
+gun_open_opts_connect_timeout_test_() ->
+    [
+        {"defaults to the API timeout", fun() ->
+            ?assertMatch(#{connect_timeout := 30000}, aws_lib:gun_open_opts(tls, []))
+        end},
+        {"defaults to the request timeout", fun() ->
+            ?assertMatch(
+                #{connect_timeout := 5000, timeout := 5000},
+                aws_lib:gun_open_opts(tls, [{timeout, 5000}])
+            )
+        end},
+        {"an explicit connect timeout wins", fun() ->
+            ?assertMatch(
+                #{connect_timeout := 1000, timeout := 5000},
+                aws_lib:gun_open_opts(tls, [{timeout, 5000}, {connect_timeout, 1000}])
+            )
+        end}
+    ].
+
 endpoint_host_test_() ->
     [
         {"dynamodb service", fun() ->
