@@ -43,7 +43,7 @@
 -endif.
 
 -include("aws_lib.hrl").
--include_lib("kernel/include/logger.hrl").
+-include("aws.hrl").
 
 -opaque aws_state() :: #aws_state{}.
 
@@ -303,7 +303,9 @@ set_credentials(AccessKey, SecretAccessKey, SecurityToken, State) ->
 %%      If the credentials are not available or have expired, then refresh them before performing the request.
 %% @end
 ensure_credentials_valid(State) ->
-    ?LOG_DEBUG("Making sure AWS credentials are available and still valid"),
+    ?LOG_DEBUG("Making sure AWS credentials are available and still valid", #{
+        domain => ?AWS_LOG_DOMAIN
+    }),
     case has_credentials(State) of
         true ->
             {ok, State};
@@ -521,15 +523,15 @@ local_time() ->
 %% @doc Determine whether or not an Imdsv2Token has expired.
 %% @end
 expired_imdsv2_token(undefined) ->
-    ?LOG_DEBUG("EC2 IMDSv2 token has not yet been obtained"),
+    ?LOG_DEBUG("EC2 IMDSv2 token has not yet been obtained", #{domain => ?AWS_LOG_DOMAIN}),
     true;
 expired_imdsv2_token(#imdsv2token{expiration = undefined}) ->
-    ?LOG_DEBUG("EC2 IMDSv2 token is not available"),
+    ?LOG_DEBUG("EC2 IMDSv2 token is not available", #{domain => ?AWS_LOG_DOMAIN}),
     true;
 expired_imdsv2_token(#imdsv2token{expiration = Expiration}) ->
     Now = calendar:datetime_to_gregorian_seconds(local_time()),
     HasExpired = Now >= Expiration,
-    ?LOG_DEBUG("EC2 IMDSv2 token has expired: ~tp", [HasExpired]),
+    ?LOG_DEBUG("EC2 IMDSv2 token has expired: ~tp", [HasExpired], #{domain => ?AWS_LOG_DOMAIN}),
     HasExpired.
 
 -spec get_imdsv2_token(State :: aws_state()) -> {ok, imdsv2token() | undefined}.
@@ -574,7 +576,9 @@ ensure_imdsv2_token_valid(State0) ->
 %% @doc Invoke an API call to an AWS service.
 %% @end
 api_get_request(Service, Path, State) ->
-    ?LOG_DEBUG("invoking AWS get request {Service: ~tp; Path: ~tp}...", [Service, Path]),
+    ?LOG_DEBUG("invoking AWS get request {Service: ~tp; Path: ~tp}...", [Service, Path], #{
+        domain => ?AWS_LOG_DOMAIN
+    }),
     api_request_with_retries(
         Service,
         get,
@@ -598,7 +602,9 @@ api_get_request(Service, Path, State) ->
 %%      format.
 %% @end
 api_post_request(Service, Path, Body, Headers, State) ->
-    ?LOG_DEBUG("invoking AWS post request {Service: ~tp; Path: ~tp}...", [Service, Path]),
+    ?LOG_DEBUG("invoking AWS post request {Service: ~tp; Path: ~tp}...", [Service, Path], #{
+        domain => ?AWS_LOG_DOMAIN
+    }),
     api_request_with_retries(
         Service,
         post,
@@ -673,7 +679,9 @@ api_request_with_retries(Service, Method, Path, Body, Headers, Retries, BackoffB
                     perform_request_reuse(Service, Method, Headers, Path, Body, [], State1, ConnIn),
                 case Result of
                     {ok, {_RespHeaders, Payload}, State2} ->
-                        ?LOG_DEBUG("AWS request succeeded: ~ts", [Path]),
+                        ?LOG_DEBUG("AWS request succeeded: ~ts", [Path], #{
+                            domain => ?AWS_LOG_DOMAIN
+                        }),
                         State3 = finish_conn(Conn1, State2),
                         %% finish_conn/2 has reconciled the connection into
                         %% State3; drop it from the carried context so the outer
@@ -685,12 +693,16 @@ api_request_with_retries(Service, Method, Path, Body, Headers, Retries, BackoffB
                         %% on an HTTP error) or a tuple such as
                         %% {gun_open_failed, Reason} on a connection failure, so
                         %% use ~tp rather than ~ts.
-                        ?LOG_WARNING("Error occurred: ~tp", [Message]),
+                        ?LOG_WARNING("Error occurred: ~tp", [Message], #{domain => ?AWS_LOG_DOMAIN}),
                         case Response of
                             {_, Payload} ->
-                                ?LOG_WARNING("Failed AWS request: ~ts~nResponse: ~tp", [
-                                    Path, Payload
-                                ]);
+                                ?LOG_WARNING(
+                                    "Failed AWS request: ~ts~nResponse: ~tp",
+                                    [
+                                        Path, Payload
+                                    ],
+                                    #{domain => ?AWS_LOG_DOMAIN}
+                                );
                             _ ->
                                 ok
                         end,
@@ -707,7 +719,8 @@ api_request_with_retries(Service, Method, Path, Body, Headers, Retries, BackoffB
                                 %% sees a permanent failure.
                                 ?LOG_ERROR(
                                     "Request to AWS service has failed with a permanent error: ~tp",
-                                    [Message]
+                                    [Message],
+                                    #{domain => ?AWS_LOG_DOMAIN}
                                 ),
                                 {stop, exhausted_error(Error), {State1, Conn1, PrevError}};
                             retriable ->
@@ -733,12 +746,16 @@ api_request_with_retries(Service, Method, Path, Body, Headers, Retries, BackoffB
     OnRetry = fun(AttemptNumber, _Error, _Ctx) ->
         %% AttemptNumber is 1-based; after N attempts, Retries - N remain.
         Remaining = Retries - AttemptNumber,
-        ?LOG_WARNING("Will retry AWS request, remaining retries: ~b", [Remaining]),
+        ?LOG_WARNING("Will retry AWS request, remaining retries: ~b", [Remaining], #{
+            domain => ?AWS_LOG_DOMAIN
+        }),
         ok
     end,
 
     OnExhausted = fun(_TotalAttempts, _LastAttemptError, {_St, _Co, LastErr}) ->
-        ?LOG_ERROR("Request to AWS service has failed after ~b retries", [?MAX_RETRIES]),
+        ?LOG_ERROR("Request to AWS service has failed after ~b retries", [?MAX_RETRIES], #{
+            domain => ?AWS_LOG_DOMAIN
+        }),
         %% Surface the last attempt's decoded AWS error so the caller can act on
         %% the service error code (throttling vs invalid parameter vs access
         %% denied) rather than a generic string (issue #82).

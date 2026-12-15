@@ -7,7 +7,7 @@
 
 -behaviour(application).
 
--include_lib("kernel/include/logger.hrl").
+-include("aws.hrl").
 
 -export([start/2, stop/1]).
 
@@ -35,5 +35,5 @@ stop(_State) ->
 boot_step(aws_arn_config) ->
     aws_arn_config:process_arns();
 boot_step(Unknown) ->
-    ?LOG_WARNING("unknown boot step: ~tp", [Unknown]),
+    ?LOG_WARNING("unknown boot step: ~tp", [Unknown], #{domain => ?AWS_LOG_DOMAIN}),
     ok.

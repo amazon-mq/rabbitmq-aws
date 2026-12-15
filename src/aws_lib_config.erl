@@ -31,7 +31,7 @@
 -endif.
 
 -include("aws_lib.hrl").
--include_lib("kernel/include/logger.hrl").
+-include("aws.hrl").
 
 -spec credentials(aws_config()) ->
     {ok, aws_credentials(), aws_config()} | error().
@@ -853,14 +853,16 @@ parse_body_response({ok, {{_, 401, _}, _, _}}) ->
     ?LOG_ERROR(
         get_instruction_on_instance_metadata_error(
             "Unauthorized instance metadata service request."
-        )
+        ),
+        #{domain => ?AWS_LOG_DOMAIN}
     ),
     {error, undefined};
 parse_body_response({ok, {{_, 403, _}, _, _}}) ->
     ?LOG_ERROR(
         get_instruction_on_instance_metadata_error(
             "The request is not allowed or the instance metadata service is turned off."
-        )
+        ),
+        #{domain => ?AWS_LOG_DOMAIN}
     ),
     {error, undefined};
 parse_body_response(_) ->
@@ -886,7 +888,7 @@ parse_credentials_response({ok, {{_, 200, _}, _, Body}}) ->
 %% @doc Wrap httpc:get/4 to simplify Instance Metadata service v2 requests
 %% @end
 perform_http_get_instance_metadata(URL, Config) ->
-    ?LOG_DEBUG("Querying instance metadata service: ~tp", [URL]),
+    ?LOG_DEBUG("Querying instance metadata service: ~tp", [URL], #{domain => ?AWS_LOG_DOMAIN}),
     % Parse metadata service URL
     case aws_lib_uri:parse(URL) of
         {ok, Uri} ->
@@ -973,7 +975,9 @@ region_from_availability_zone(Value) ->
 %% @end
 load_imdsv2_token() ->
     TokenUrl = imdsv2_token_url(),
-    ?LOG_INFO("Attempting to obtain EC2 IMDSv2 token from ~tp ...", [TokenUrl]),
+    ?LOG_INFO("Attempting to obtain EC2 IMDSv2 token from ~tp ...", [TokenUrl], #{
+        domain => ?AWS_LOG_DOMAIN
+    }),
     % Parse metadata service URL
     case aws_lib_uri:parse(TokenUrl) of
         {ok, Uri} ->
@@ -986,7 +990,8 @@ load_imdsv2_token() ->
                     "Failed to parse EC2 IMDSv2 token URL: ~tp. "
                     "Falling back to EC2 IMDSv1 for now. It is recommended to use EC2 IMDSv2."
                 ),
-                [Reason]
+                [Reason],
+                #{domain => ?AWS_LOG_DOMAIN}
             ),
             undefined
     end.
@@ -1000,11 +1005,12 @@ load_imdsv2_token(Uri) ->
     Opts = maps:put(timeout, ?DEFAULT_IMDS_TIMEOUT, metadata_open_opts()),
     case aws_lib_httpc:request(Host, Port, put, Path, Headers, <<>>, Opts) of
         {ok, {{_, 200, _}, _RespHeaders, Body}} ->
-            ?LOG_DEBUG("Successfully obtained EC2 IMDSv2 token."),
+            ?LOG_DEBUG("Successfully obtained EC2 IMDSv2 token.", #{domain => ?AWS_LOG_DOMAIN}),
             binary_to_list(Body);
         {ok, {{_, 400, _}, _RespHeaders, _Body}} ->
             ?LOG_WARNING(
-                "Failed to obtain EC2 IMDSv2 token: Missing or Invalid Parameters – The PUT request is not valid."
+                "Failed to obtain EC2 IMDSv2 token: Missing or Invalid Parameters – The PUT request is not valid.",
+                #{domain => ?AWS_LOG_DOMAIN}
             ),
             undefined;
         Other ->
@@ -1013,7 +1019,8 @@ load_imdsv2_token(Uri) ->
                     "Failed to obtain EC2 IMDSv2 token: ~tp. "
                     "Falling back to EC2 IMDSv1 for now. It is recommended to use EC2 IMDSv2."
                 ),
-                [Other]
+                [Other],
+                #{domain => ?AWS_LOG_DOMAIN}
             ),
             undefined
     end.
@@ -1027,7 +1034,9 @@ instance_metadata_request_headers(Config) ->
             {ok, [], Config};
         %% undefined or {ok, true}
         _ ->
-            ?LOG_DEBUG("EC2 Instance Metadata Service v2 (IMDSv2) is preferred."),
+            ?LOG_DEBUG("EC2 Instance Metadata Service v2 (IMDSv2) is preferred.", #{
+                domain => ?AWS_LOG_DOMAIN
+            }),
             maybe_imdsv2_token_headers(Config)
     end.
 
