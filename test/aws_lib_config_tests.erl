@@ -253,6 +253,17 @@ credentials_test_() ->
                 ?assertEqual(undefined, Creds#aws_credentials.security_token),
                 ?assertEqual(S, S1)
             end},
+            {"from config file with only the key in profile", fun() ->
+                setup_test_config_env_var(),
+                setup_test_credentials_env_var(),
+                S = #aws_config{},
+                meck:expect(aws_lib, ensure_imdsv2_token_valid, 1, {ok, undefined, S}),
+                mock_gun_imdsv2_failure(),
+                ?assertEqual(
+                    {error, undefined},
+                    aws_lib_config:credentials("only-key", S)
+                )
+            end},
             {"from config file with bad profile", fun() ->
                 setup_test_config_env_var(),
                 S = #aws_config{},

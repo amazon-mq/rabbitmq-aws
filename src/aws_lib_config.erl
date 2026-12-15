@@ -575,6 +575,8 @@ lookup_credentials(_, AccessKey, SecretKey, SessionToken, Config) ->
 %% @end
 lookup_credentials_from_config(Profile, {error, _}, _, _, Config) ->
     lookup_credentials_from_file(Profile, credentials_file_data(), Config);
+lookup_credentials_from_config(Profile, _, {error, _}, _, Config) ->
+    lookup_credentials_from_file(Profile, credentials_file_data(), Config);
 lookup_credentials_from_config(_, AccessKey, SecretKey, SessionToken, Config) ->
     Creds =
         case SessionToken of
