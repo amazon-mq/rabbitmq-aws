@@ -404,14 +404,32 @@ ini_parse_line_parts(_, [RawKey]) ->
 ini_parse_lines([], _, _, Settings) ->
     Settings;
 ini_parse_lines([H | T], SectionName, Parent, Settings) ->
-    {ok, NewSectionName} = ini_parse_section_name(SectionName, H),
-    {ok, NewParent, NewSettings} = ini_parse_section(
-        H,
-        NewSectionName,
-        Parent,
-        Settings
-    ),
-    ini_parse_lines(T, NewSectionName, NewParent, NewSettings).
+    case ini_line_type(string:trim(binary_to_list(H))) of
+        comment ->
+            ini_parse_lines(T, SectionName, Parent, Settings);
+        {section, NewSectionName} ->
+            Section = proplists:get_value(NewSectionName, Settings, []),
+            NewSettings = lists:keystore(
+                NewSectionName, 1, Settings, {NewSectionName, Section}
+            ),
+            ini_parse_lines(T, NewSectionName, none, NewSettings);
+        setting ->
+            {ok, NewParent, NewSettings} = ini_parse_section(H, SectionName, Parent, Settings),
+            ini_parse_lines(T, SectionName, NewParent, NewSettings)
+    end.
+
+-spec ini_line_type(Line :: string()) -> comment | {section, string()} | setting.
+%% @doc Classify a trimmed line: a comment, a section header, or anything else.
+%% @end
+ini_line_type([C | _]) when C =:= $#; C =:= $; ->
+    comment;
+ini_line_type("[" ++ Rest) when Rest =/= "" ->
+    case lists:last(Rest) of
+        $] -> {section, string:trim(lists:droplast(Rest))};
+        _ -> setting
+    end;
+ini_line_type(_) ->
+    setting.
 
 -spec ini_parse_section(
     Line :: binary(),
@@ -433,21 +451,6 @@ ini_parse_section(Line, SectionName, Parent, Settings) ->
             Settings,
             {SectionName, NewSection}
         )}.
-
--spec ini_parse_section_name(
-    CurrentSection :: string() | atom(),
-    Line :: binary()
-) ->
-    {ok, SectionName :: string()}.
-%% @doc Attempts to parse a section name from the current line, returning either
-%%      the new parsed section name, or the current section name.
-%% @end
-ini_parse_section_name(CurrentSection, Line) ->
-    Value = binary_to_list(Line),
-    case re:run(Value, "\\[([\\w\\s+\\-_]+)\\]", [{capture, all, list}]) of
-        {match, [_, SectionName]} -> {ok, SectionName};
-        nomatch -> {ok, CurrentSection}
-    end.
 
 -spec ini_split_line(binary()) -> list().
 %% @doc Split a key value pair on the first ``=`` only, returning ``[Key]`` for a

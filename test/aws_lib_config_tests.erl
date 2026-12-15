@@ -112,6 +112,54 @@ config_file_data_test_() ->
                 aws_lib_config:config_file_data()
             )
         end},
+        {"dotted profile name", fun() ->
+            Lines = [
+                <<"[default]">>,
+                <<"region = us-east-1">>,
+                <<"[profile dev.team]">>,
+                <<"region = eu-west-1">>
+            ],
+            ?assertEqual(
+                [
+                    {"default", [{region, "us-east-1"}]},
+                    {"profile dev.team", [{region, "eu-west-1"}]}
+                ],
+                aws_lib_config:ini_parse_lines(Lines, none, none, [])
+            )
+        end},
+        {"comments are skipped", fun() ->
+            Lines = [
+                <<"[default]">>,
+                <<"# copied from [prod]">>,
+                <<"  ; region = eu-west-1">>,
+                <<"region = us-east-1">>
+            ],
+            ?assertEqual(
+                [{"default", [{region, "us-east-1"}]}],
+                aws_lib_config:ini_parse_lines(Lines, none, none, [])
+            )
+        end},
+        {"brackets in a value", fun() ->
+            Lines = [
+                <<"[default]">>,
+                <<"aws_secret_access_key = abc[x]def">>,
+                <<"region = us-east-1">>
+            ],
+            ?assertEqual(
+                [
+                    {"default", [
+                        {aws_secret_access_key, "abc[x]def"}, {region, "us-east-1"}
+                    ]}
+                ],
+                aws_lib_config:ini_parse_lines(Lines, none, none, [])
+            )
+        end},
+        {"empty section", fun() ->
+            ?assertEqual(
+                [{"default", []}],
+                aws_lib_config:ini_parse_lines([<<"[default]">>, <<"">>], none, none, [])
+            )
+        end},
         {"file does not exist", fun() ->
             ?assertEqual(
                 {error, enoent},
