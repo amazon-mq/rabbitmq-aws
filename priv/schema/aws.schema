@@ -172,29 +172,20 @@
 %% the app env only when an operator sets it explicitly.
 
 %% @doc Maximum HTTP request body size in bytes (effective default 65536).
-%% The 1..1048576 bound is enforced at runtime by
-%% aws_auth_validate_mgmt:max_body_size/0, which falls back to the default for
-%% an out-of-range value. The datatype is plain `integer' rather than an inline
-%% {integer, [{min, _}, {max, _}]}: the constrained form is rejected by older
-%% cuttlefish releases ("not a supported datatype"), and this plugin is loaded
-%% against a range of broker versions.
+%% aws_auth_validate_mgmt:max_body_size/0 also enforces the bound at runtime.
 {mapping, "aws.auth_validation.max_body_size", "aws.auth_validation_max_body_size",
-    [{datatype, integer}]}.
+    [{datatype, {integer, [{min, 1}, {max, 1048576}]}}]}.
 
 %% @doc Maximum concurrent outbound auth-validation connections (effective
-%% default 5). The 1..100 bound is enforced at runtime by
-%% aws_sup:get_int_env/3, which falls back to the default for an out-of-range
-%% value. Plain `integer' datatype: see the max_body_size note above.
+%% default 5). aws_app_env:get_int_env/4 also enforces the bound at runtime.
 {mapping, "aws.auth_validation.max_concurrent", "aws.auth_validation_max_concurrent",
-    [{datatype, integer}]}.
+    [{datatype, {integer, [{min, 1}, {max, 100}]}}]}.
 
 %% @doc Per-connection timeout in milliseconds for outbound calls (effective
-%% default 5000). The 1..60000 bound is enforced at runtime by
-%% aws_auth_validate_ldap:connection_timeout_ms/0, which falls back to the
-%% default for an out-of-range value. Plain `integer' datatype: see the
-%% max_body_size note above.
+%% default 5000). aws_auth_validate_ssl:connection_timeout_ms/1 also enforces
+%% the bound at runtime.
 {mapping, "aws.auth_validation.connection_timeout_ms", "aws.auth_validation_connection_timeout_ms",
-    [{datatype, integer}]}.
+    [{datatype, {integer, [{min, 1}, {max, 60000}]}}]}.
 
 %% @doc Required management user tag to access the endpoint (effective
 %% default administrator). This endpoint makes outbound LDAP/network
