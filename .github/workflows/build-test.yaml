@@ -37,9 +37,10 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}/rabbitmq-server
-          key: rmq-${{ matrix.rmq-version }}-otp-${{ matrix.otp-version }}-elixir-${{ matrix.elixir-version }}
+          key: rmq-${{ matrix.rmq-version }}-otp-${{ matrix.otp-version }}-elixir-${{ matrix.elixir-version }}-
+          restore-keys: rmq-${{ matrix.rmq-version }}-otp-${{ matrix.otp-version }}-elixir-${{ matrix.elixir-version }}
       - id: maybe-fail-rabbitmq-server-miss
-        if: steps.restore-rabbitmq-server-cache.outputs.cache-hit != 'true'
+        if: steps.restore-rabbitmq-server-cache.outputs.cache-matched-key == ''
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
@@ -49,6 +50,8 @@ jobs:
         with:
           otp-version: ${{ matrix.otp-version }}
           elixir-version: ${{ matrix.elixir-version }}
+      - id: rabbitmq-server
+        run: echo "sha=$(git -C ${{ github.workspace }}/rabbitmq-server rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: rabbitmq-server/deps/aws
@@ -76,7 +79,7 @@ jobs:
       # Cache the PLT because building it is slow. The PLT holds OTP, rabbit,
       # and this plugin's declared dependencies (never src/, which is analyzed
       # live), so its contents are pinned by the runner OS, the resolved OTP
-      # version, the rabbitmq-server checkout, and the dependency set declared
+      # version, the rabbitmq-server commit, and the dependency set declared
       # in the Makefile. The OTP version comes from the setup-beam step output,
       # not matrix.otp-version, so it is the exact patch release (e.g. 27.3.4.14
       # rather than 27): a patch bump changes OTP's specs and therefore the PLT,
@@ -95,7 +98,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}/rabbitmq-server/deps/aws/.aws.plt
-          key: plt-${{ runner.os }}-rmq-${{ matrix.rmq-version }}-otp-${{ steps.beam.outputs.otp-version }}-elixir-${{ matrix.elixir-version }}-${{ hashFiles('rabbitmq-server/deps/aws/Makefile') }}
+          key: plt-${{ runner.os }}-rmq-${{ matrix.rmq-version }}-${{ steps.rabbitmq-server.outputs.sha }}-otp-${{ steps.beam.outputs.otp-version }}-elixir-${{ matrix.elixir-version }}-${{ hashFiles('rabbitmq-server/deps/aws/Makefile') }}
       - name: Run dialyzer
         if: matrix.dialyze
         run: make -C ${{ github.workspace }}/rabbitmq-server/deps/aws dialyze

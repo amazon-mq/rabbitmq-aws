@@ -28,16 +28,26 @@ jobs:
             otp-version: 26
             elixir-version: 1.16
     steps:
-      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
-        with:
-          otp-version: ${{ matrix.otp-version }}
-          elixir-version: ${{ matrix.elixir-version }}
       - id: clone-rabbitmq-server
         run: |
           git clone --branch ${{ matrix.rmq-version }} https://github.com/rabbitmq/rabbitmq-server.git ${{ github.workspace }}/rabbitmq-server
-      - id: build-rabbitmq-server
-        run: make -C ${{ github.workspace }}/rabbitmq-server
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          echo "sha=$(git -C ${{ github.workspace }}/rabbitmq-server rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - id: lookup-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}/rabbitmq-server
-          key: rmq-${{ matrix.rmq-version }}-otp-${{ matrix.otp-version }}-elixir-${{ matrix.elixir-version }}
+          key: rmq-${{ matrix.rmq-version }}-otp-${{ matrix.otp-version }}-elixir-${{ matrix.elixir-version }}-${{ steps.clone-rabbitmq-server.outputs.sha }}
+          lookup-only: true
+      - if: steps.lookup-cache.outputs.cache-hit != 'true'
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          otp-version: ${{ matrix.otp-version }}
+          elixir-version: ${{ matrix.elixir-version }}
+      - id: build-rabbitmq-server
+        if: steps.lookup-cache.outputs.cache-hit != 'true'
+        run: make -C ${{ github.workspace }}/rabbitmq-server
+      - if: steps.lookup-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/rabbitmq-server
+          key: rmq-${{ matrix.rmq-version }}-otp-${{ matrix.otp-version }}-elixir-${{ matrix.elixir-version }}-${{ steps.clone-rabbitmq-server.outputs.sha }}
