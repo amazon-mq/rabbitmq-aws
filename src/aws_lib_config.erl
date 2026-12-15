@@ -917,12 +917,17 @@ get_instruction_on_instance_metadata_error(ErrorMessage) ->
 parse_iso8601_timestamp(Timestamp) when is_binary(Timestamp) ->
     parse_iso8601_timestamp(binary_to_list(Timestamp));
 parse_iso8601_timestamp(Timestamp) ->
-    [Date, Time] = string:tokens(Timestamp, "T"),
-    [Year, Month, Day] = string:tokens(Date, "-"),
-    [Hour, Minute, Second] = string:tokens(Time, ":"),
-    {{list_to_integer(Year), list_to_integer(Month), list_to_integer(Day)}, {
-        list_to_integer(Hour), list_to_integer(Minute), list_to_integer(string:left(Second, 2))
-    }}.
+    Seconds = calendar:rfc3339_to_system_time(to_rfc3339(Timestamp), [{unit, second}]),
+    calendar:system_time_to_universal_time(Seconds, second).
+
+%% RFC 3339 requires a zone designator with a colon in the offset. Accept the
+%% ISO 8601 basic offset (`+0530'), and read a timestamp without a zone as UTC.
+to_rfc3339(Timestamp) ->
+    WithColon = re:replace(Timestamp, "([+-][0-9]{2})([0-9]{2})$", "\\1:\\2", [{return, list}]),
+    case re:run(WithColon, "([Zz]|[+-][0-9]{2}:[0-9]{2})$") of
+        {match, _} -> WithColon;
+        nomatch -> WithColon ++ "Z"
+    end.
 
 -spec profile() -> string().
 %% @doc Return the value of the AWS_DEFAULT_PROFILE environment variable or the

@@ -543,6 +543,27 @@ parse_iso8601_test_() ->
             Value = "2016-05-19T18:25:23Z",
             Expectation = {{2016, 5, 19}, {18, 25, 23}},
             ?assertEqual(Expectation, aws_lib_config:parse_iso8601_timestamp(Value))
+        end},
+        {"offsets are converted to UTC", fun() ->
+            [
+                ?assertEqual(Expectation, aws_lib_config:parse_iso8601_timestamp(Value))
+             || {Value, Expectation} <- [
+                    {"2026-08-03T20:00:42+00:00", {{2026, 8, 3}, {20, 0, 42}}},
+                    {"2026-08-03T20:00:42+05:30", {{2026, 8, 3}, {14, 30, 42}}},
+                    {"2026-08-03T20:00:42+0530", {{2026, 8, 3}, {14, 30, 42}}},
+                    {"2026-08-03T23:00:42-0800", {{2026, 8, 4}, {7, 0, 42}}}
+                ]
+            ]
+        end},
+        {"fractional seconds and no zone", fun() ->
+            ?assertEqual(
+                {{2026, 8, 3}, {20, 0, 42}},
+                aws_lib_config:parse_iso8601_timestamp(<<"2026-08-03T20:00:42.123Z">>)
+            ),
+            ?assertEqual(
+                {{2026, 8, 3}, {20, 0, 42}},
+                aws_lib_config:parse_iso8601_timestamp("2026-08-03T20:00:42")
+            )
         end}
     ].
 
