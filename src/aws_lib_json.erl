@@ -17,46 +17,23 @@ decode(Value) when is_list(Value) ->
 decode(<<>>) ->
     [];
 decode(Value) when is_binary(Value) ->
-    Decoded0 = rabbit_json:decode(Value),
-    Decoded = maps:to_list(Decoded0),
-    convert_binary_values(Decoded, []).
+    object_to_proplist(rabbit_json:decode(Value)).
 
--spec convert_binary_values(Value :: list(), Accumulator :: list()) -> list().
-%% @doc Convert the binary key/value pairs returned by the JSON decoder to strings.
-%% @end
-convert_binary_values([], Value) ->
-    Value;
-convert_binary_values([{K, V} | T], Accum) when is_map(V) ->
-    convert_binary_values(
-        T,
-        lists:append(
-            Accum,
-            [{binary_to_list(K), convert_binary_values(maps:to_list(V), [])}]
-        )
-    );
-convert_binary_values([{K, V} | T], Accum) when is_list(V) ->
-    convert_binary_values(
-        T,
-        lists:append(
-            Accum,
-            [{binary_to_list(K), convert_binary_values(V, [])}]
-        )
-    );
-convert_binary_values([{} | T], Accum) ->
-    convert_binary_values(T, [{} | Accum]);
-convert_binary_values([{K, V} | T], Accum) when is_binary(V) ->
-    convert_binary_values(T, lists:append(Accum, [{binary_to_list(K), binary_to_list(V)}]));
-convert_binary_values([{K, V} | T], Accum) ->
-    convert_binary_values(T, lists:append(Accum, [{binary_to_list(K), V}]));
-convert_binary_values([M | T], Accum) when is_map(M) andalso map_size(M) =:= 0 ->
-    convert_binary_values(T, [{} | Accum]);
-convert_binary_values([H | T], Accum) when is_map(H) ->
-    convert_binary_values(T, lists:append(Accum, convert_binary_values(maps:to_list(H), [])));
-convert_binary_values([H | T], Accum) when is_binary(H) ->
-    convert_binary_values(T, lists:append(Accum, [binary_to_list(H)]));
-convert_binary_values([H | T], Accum) when is_integer(H) ->
-    convert_binary_values(T, lists:append(Accum, [H]));
-convert_binary_values([H | T], Accum) when is_atom(H) ->
-    convert_binary_values(T, lists:append(Accum, [H]));
-convert_binary_values([H | T], Accum) ->
-    convert_binary_values(T, lists:append(Accum, convert_binary_values(H, []))).
+%% Each array element is converted on its own, so an array of objects becomes a
+%% list of proplists.
+object_to_proplist(Object) ->
+    [{binary_to_list(K), convert_value(V)} || {K, V} <- maps:to_list(Object)].
+
+convert_value(V) when is_map(V) ->
+    object_to_proplist(V);
+convert_value(V) when is_list(V) ->
+    [convert_element(E) || E <- V];
+convert_value(V) when is_binary(V) ->
+    binary_to_list(V);
+convert_value(V) ->
+    V.
+
+convert_element(E) when is_map(E), map_size(E) =:= 0 ->
+    {};
+convert_element(E) ->
+    convert_value(E).

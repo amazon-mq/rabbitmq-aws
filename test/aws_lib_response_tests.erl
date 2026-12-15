@@ -158,6 +158,18 @@ classify_response_test_() ->
         {"an unfollowed 3xx is not retriable", fun() ->
             ?assertEqual(not_retriable, Classify(Resp(302, <<"text/xml">>, <<>>)))
         end},
+        {"a throttling error code inside an array is retriable", fun() ->
+            ?assertEqual(
+                retriable,
+                Classify(
+                    Resp(
+                        400,
+                        <<"application/json">>,
+                        <<"{\"Errors\": [{\"Code\": \"ThrottlingException\"}]}">>
+                    )
+                )
+            )
+        end},
         {"a transport error is retriable", fun() ->
             ?assertEqual(retriable, Classify({error, timeout}))
         end},
