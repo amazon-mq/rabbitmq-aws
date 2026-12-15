@@ -63,9 +63,18 @@ format_response({ok, {{_Version, StatusCode, _Message}, Headers, Body}}) when
 ->
     {ok, {Headers, maybe_decode_body(get_content_type(Headers), Body)}};
 format_response({ok, {{_Version, _StatusCode, Message}, Headers, Body}}) ->
-    {error, Message, {Headers, maybe_decode_body(get_content_type(Headers), Body)}};
+    {error, Message, {Headers, decode_error_body(get_content_type(Headers), Body)}};
 format_response({error, Reason}) ->
     {error, Reason, undefined}.
+
+%% An error response can come from a load balancer or proxy rather than the
+%% service, with a body that does not match its content type.
+decode_error_body(ContentType, Body) ->
+    try
+        maybe_decode_body(ContentType, Body)
+    catch
+        _:_ -> Body
+    end.
 
 -spec classify_response(Response :: aws_lib_httpc:response(), Formatted :: result()) ->
     retriable | not_retriable.
