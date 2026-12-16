@@ -992,9 +992,10 @@ gun_request(Method, URI, Headers, Body, Options) ->
 %% Build aws_lib_httpc open options from the request Options and Transport:
 %% derive Gun protocols from the requested HTTP version, use the given transport
 %% (TLS or plain TCP), and thread the connect and request timeouts through. The
-%% transport is scheme-driven (see aws_lib_uri:transport/1) rather than derived
-%% from the port, so an https endpoint on a non-443 port still uses TLS and an
-%% http override stays plaintext.
+%% connect timeout defaults to the request timeout. The transport is
+%% scheme-driven (see aws_lib_uri:transport/1) rather than derived from the
+%% port, so an https endpoint on a non-443 port still uses TLS and an http
+%% override stays plaintext.
 gun_open_opts(Transport, Options) when Transport =:= tls; Transport =:= tcp ->
     HttpVersion = proplists:get_value(version, Options, "HTTP/1.1"),
     Protocols =
@@ -1006,11 +1007,12 @@ gun_open_opts(Transport, Options) when Transport =:= tls; Transport =:= tcp ->
             % Default: try HTTP/2, fallback to HTTP/1.1
             _ -> [http2, http]
         end,
+    Timeout = proplists:get_value(timeout, Options, ?DEFAULT_API_TIMEOUT),
     #{
         transport => Transport,
         protocols => Protocols,
-        connect_timeout => proplists:get_value(connect_timeout, Options, infinity),
-        timeout => proplists:get_value(timeout, Options, ?DEFAULT_API_TIMEOUT)
+        connect_timeout => proplists:get_value(connect_timeout, Options, Timeout),
+        timeout => Timeout
     }.
 
 -spec parse_volumes_response(term()) -> {'ok', volumes_list()} | {'error', 'parse_error'}.
