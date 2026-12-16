@@ -1045,10 +1045,12 @@ discover_jwks_uri(IssuerUrl, SslOpts, Timeout, Profile) ->
                     {autoredirect, false}
                 ] ++ ssl_http_opt(Host, SslOpts),
             Request = {PinnedDiscoveryStr, [{"host", Host}]},
-            case httpc:request(get, Request, HttpOpts, [{body_format, binary}], Profile) of
-                {ok, {{_Vsn, 200, _Phrase}, _Headers, Body}} ->
+            case aws_auth_validate_httpc:request(get, Request, HttpOpts, Profile) of
+                {ok, 200, Body} ->
                     parse_discovery_doc(Body);
-                {ok, {{_Vsn, _Code, _Phrase}, _Headers, _Body}} ->
+                {ok, _Code, _Body} ->
+                    {error, auth_failed, ?REASON_DISCOVERY};
+                {error, body_too_large} ->
                     {error, auth_failed, ?REASON_DISCOVERY};
                 {error, Reason} ->
                     classify_http_error(Reason)
@@ -1090,13 +1092,15 @@ fetch_and_validate_jwks(JwksUrl, SslOpts, Timeout, Profile) ->
                     {autoredirect, false}
                 ] ++ ssl_http_opt(Host, SslOpts),
             Request = {UrlStr, [{"host", Host}]},
-            case httpc:request(get, Request, HttpOpts, [{body_format, binary}], Profile) of
-                {ok, {{_Vsn, 200, _Phrase}, _Headers, Body}} ->
+            case aws_auth_validate_httpc:request(get, Request, HttpOpts, Profile) of
+                {ok, 200, Body} ->
                     case parse_jwks(Body) of
                         {ok, Keys} -> {ok, Keys};
                         error -> {error, auth_failed, ?REASON_ENDPOINT}
                     end;
-                {ok, {{_Vsn, _Code, _Phrase}, _Headers, _Body}} ->
+                {ok, _Code, _Body} ->
+                    {error, auth_failed, ?REASON_ENDPOINT};
+                {error, body_too_large} ->
                     {error, auth_failed, ?REASON_ENDPOINT};
                 {error, Reason} ->
                     classify_http_error(Reason)

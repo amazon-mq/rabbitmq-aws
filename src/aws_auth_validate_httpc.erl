@@ -26,10 +26,12 @@
 -export([
     claim_probe_profile/1,
     set_probe_profile_opts/1,
-    stop_probe_profile/1
+    stop_probe_profile/1,
+    request/4
 ]).
 
 -define(PROFILE_POOL_SIZE, 128).
+-define(MAX_RESPONSE_BODY_BYTES, 1_048_576).
 
 profile_atom(Prefix, Slot) ->
     list_to_atom(Prefix ++ integer_to_list(Slot)).
@@ -88,3 +90,62 @@ set_probe_profile_opts(Profile) ->
 stop_probe_profile(Profile) ->
     _ = inets:stop(httpc, Profile),
     ok.
+
+%% httpc streams only 200 and 206 bodies, so only those are limited; any other
+%% status is buffered in full and bounded only by the request timeout.
+-spec request(get | post, tuple(), [{atom(), term()}], atom()) ->
+    {ok, non_neg_integer(), binary()} | {error, term()}.
+request(Method, Request, HttpOpts, Profile) ->
+    Opts = [{sync, false}, {stream, self}, {body_format, binary}],
+    case httpc:request(Method, Request, HttpOpts, Opts, Profile) of
+        {ok, RequestId} ->
+            Deadline = erlang:monotonic_time(millisecond) + proplists:get_value(timeout, HttpOpts),
+            receive_response(RequestId, Profile, Deadline);
+        {error, _} = Error ->
+            Error
+    end.
+
+receive_response(RequestId, Profile, Deadline) ->
+    receive
+        {http, {RequestId, stream_start, _Headers}} ->
+            receive_body(RequestId, Profile, Deadline, [], 0);
+        {http, {RequestId, {error, _} = Error}} ->
+            Error;
+        {http, {RequestId, {{_Vsn, Code, _Phrase}, _Headers, Body}}} ->
+            {ok, Code, Body}
+    after remaining(Deadline) ->
+        cancel(RequestId, Profile, timeout)
+    end.
+
+%% A 206 is reported as 200: the probes send no Range header.
+receive_body(RequestId, Profile, Deadline, Acc, Size) ->
+    receive
+        {http, {RequestId, stream, Part}} when
+            Size + byte_size(Part) > ?MAX_RESPONSE_BODY_BYTES
+        ->
+            cancel(RequestId, Profile, body_too_large);
+        {http, {RequestId, stream, Part}} ->
+            receive_body(RequestId, Profile, Deadline, [Acc, Part], Size + byte_size(Part));
+        {http, {RequestId, stream_end, _Headers}} ->
+            {ok, 200, iolist_to_binary(Acc)};
+        {http, {RequestId, {error, _} = Error}} ->
+            Error
+    after remaining(Deadline) ->
+        cancel(RequestId, Profile, timeout)
+    end.
+
+remaining(Deadline) ->
+    max(0, Deadline - erlang:monotonic_time(millisecond)).
+
+cancel(RequestId, Profile, Reason) ->
+    _ = httpc:cancel_request(RequestId, Profile),
+    flush(RequestId),
+    {error, Reason}.
+
+flush(RequestId) ->
+    receive
+        {http, {RequestId, _}} -> flush(RequestId);
+        {http, {RequestId, _, _}} -> flush(RequestId)
+    after 0 ->
+        ok
+    end.

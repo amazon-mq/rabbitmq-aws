@@ -600,10 +600,8 @@ probe_one(Key, Url, Params, SslOpts, Profile) ->
                     %% do not re-vet the Location target).
                     {autoredirect, false}
                 ] ++ ssl_http_opt(Url, Host, SslOpts),
-            case
-                httpc:request(EffectiveMethod, Request, HttpOpts, [{body_format, binary}], Profile)
-            of
-                {ok, {{_Vsn, Code, _Phrase}, _Headers, Body}} ->
+            case aws_auth_validate_httpc:request(EffectiveMethod, Request, HttpOpts, Profile) of
+                {ok, Code, Body} ->
                     case lists:member(Code, ?AUTH_RESPONSE_CODES) of
                         %% A usable status is necessary but not sufficient: the
                         %% body must also match rabbit_auth_backend_http's
@@ -613,6 +611,8 @@ probe_one(Key, Url, Params, SslOpts, Profile) ->
                         true -> Classifier(Body);
                         false -> {error, auth_failed, ?REASON_ENDPOINT}
                     end;
+                {error, body_too_large} ->
+                    {error, auth_failed, ?REASON_ENDPOINT};
                 {error, Reason} ->
                     classify_http_error(Reason)
             end

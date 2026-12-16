@@ -51,6 +51,7 @@ groups() ->
             non_auth_200_body_returns_auth_failed,
             client_error_404_returns_auth_failed,
             server_error_500_returns_auth_failed,
+            oversized_body_returns_auth_failed,
             unreachable_port_returns_connection_failed,
             self_signed_under_verify_peer_returns_tls_failed,
             self_signed_under_verify_none_returns_ok,
@@ -184,6 +185,9 @@ client_error_404_returns_auth_failed(Config) ->
 
 server_error_500_returns_auth_failed(Config) ->
     ?assertMatch({error, auth_failed, _}, validate(http_body(Config, "/error500"))).
+
+oversized_body_returns_auth_failed(Config) ->
+    ?assertMatch({error, auth_failed, _}, validate(http_body(Config, "/oversized"))).
 
 unreachable_port_returns_connection_failed(_Config) ->
     %% Port 1 on loopback: nothing listens, so the connect fails fast.
@@ -621,6 +625,7 @@ do(Info) ->
             "/notauth" -> {200, "<html>hello</html>"};
             "/denied404" -> {404, "deny"};
             "/error500" -> {500, "error"};
+            "/oversized" -> {200, "allow" ++ lists:append(lists:duplicate(600_000, " t"))};
             _ -> {404, "deny"}
         end,
     Head = [

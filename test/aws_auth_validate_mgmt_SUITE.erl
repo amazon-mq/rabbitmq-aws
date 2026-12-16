@@ -713,25 +713,25 @@ oauth2_evaluator_compiled_in() ->
 %% broker's own outbound calls are unaffected. Both mecks are passthrough.
 mock_oauth_network(JwksJson) ->
     catch meck:unload(aws_auth_validate_net),
-    catch meck:unload(httpc),
+    catch meck:unload(aws_auth_validate_httpc),
     ok = meck:new(aws_auth_validate_net, [passthrough, no_link]),
     meck:expect(aws_auth_validate_net, resolve_and_pin, fun(#{host := Host} = Url, _Policy) ->
         {ok, Url, Host}
     end),
-    ok = meck:new(httpc, [passthrough, unstick, no_link]),
-    meck:expect(httpc, request, fun(Method, Req, HttpOpts, Opts, Profile) ->
+    ok = meck:new(aws_auth_validate_httpc, [passthrough, no_link]),
+    meck:expect(aws_auth_validate_httpc, request, fun(Method, Req, HttpOpts, Profile) ->
         Url = aws_auth_validate_oauth_test_helpers:request_url(Req),
         case string:find(Url, "idp.example.com") of
             nomatch ->
-                meck:passthrough([Method, Req, HttpOpts, Opts, Profile]);
+                meck:passthrough([Method, Req, HttpOpts, Profile]);
             _ ->
-                {ok, {{"HTTP/1.1", 200, "OK"}, [], JwksJson}}
+                {ok, 200, JwksJson}
         end
     end),
     ok.
 
 unmock_oauth_network() ->
-    catch meck:unload(httpc),
+    catch meck:unload(aws_auth_validate_httpc),
     catch meck:unload(aws_auth_validate_net),
     ok.
 
