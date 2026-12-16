@@ -42,21 +42,19 @@ resolve_arn_fails_closed_on_none_test() ->
         {error, no_credentials_state}, aws_auth_validate_ssl:resolve_arn(<<"arn:x">>, none)
     ).
 
-%% connection_timeout_ms/1 caps at the supplied max and floors invalid values to
-%% the default -- shared by all three backends.
 connection_timeout_bounds_test() ->
     application:unset_env(aws, auth_validation_connection_timeout_ms),
     ?assertEqual(
-        5000, aws_auth_validate_ssl:connection_timeout_ms(#{default => 5000, max => 60000})
+        5000, aws_auth_validate_config:connection_timeout_ms()
     ),
     application:set_env(aws, auth_validation_connection_timeout_ms, 7000),
     ?assertEqual(
-        7000, aws_auth_validate_ssl:connection_timeout_ms(#{default => 5000, max => 60000})
+        7000, aws_auth_validate_config:connection_timeout_ms()
     ),
     %% Over the cap -> default.
     application:set_env(aws, auth_validation_connection_timeout_ms, 999999),
     ?assertEqual(
-        5000, aws_auth_validate_ssl:connection_timeout_ms(#{default => 5000, max => 60000})
+        5000, aws_auth_validate_config:connection_timeout_ms()
     ),
     application:unset_env(aws, auth_validation_connection_timeout_ms).
 

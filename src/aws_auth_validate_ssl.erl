@@ -32,7 +32,6 @@
 
 -export([
     %% assume-role / request state
-    configured_assume_role_arn/0,
     resolve_request_state/2,
     resolve_arn/2,
     %% ssl_options parsing (pure phase)
@@ -63,7 +62,6 @@
     classify_http_error/3,
     is_tls_error/1,
     %% misc shared helpers
-    connection_timeout_ms/1,
     is_nonempty_binary/1
 ]).
 
@@ -121,24 +119,6 @@
 %% assume-role / request state
 %%--------------------------------------------------------------------
 
-%% The operator-configured boot-time assume role (aws.arns.assume_role_arn),
-%% read from the same `aws, arn_config' env the boot sequence uses
-%% (aws_arn_config:maybe_assume_role/1). Returns the role ARN string, or `none'
-%% when unset.
--spec configured_assume_role_arn() -> string() | none.
-configured_assume_role_arn() ->
-    case application:get_env(aws, arn_config) of
-        {ok, ArnConfig} when is_list(ArnConfig) ->
-            case proplists:get_value(assume_role_arn, ArnConfig) of
-                undefined -> none;
-                Arn when is_list(Arn) -> Arn;
-                Arn when is_binary(Arn) -> binary_to_list(Arn);
-                _ -> none
-            end;
-        _ ->
-            none
-    end.
-
 %% Build the per-request aws_lib state used for every ARN fetch in this request,
 %% and thread it into Params under `aws_state'. MustAssume indicates whether the
 %% request references any ARN (true = a fetch will occur, so a role is required).
@@ -169,7 +149,7 @@ resolve_request_state(Params, Opts) ->
             %% resolve_arn/2.
             {ok, Params#{aws_state => none}};
         true ->
-            case configured_assume_role_arn() of
+            case aws_arn_config:configured_assume_role_arn() of
                 none ->
                     {error, config_conflict, reason(no_assume_role, Opts)};
                 RoleArn ->
@@ -642,16 +622,6 @@ to_version(<<"tlsv1">>) -> tlsv1.
 %%--------------------------------------------------------------------
 
 is_nonempty_binary(B) -> is_binary(B) andalso byte_size(B) > 0.
-
-%% Per-request connection timeout (ms), read from aws env. Bounded to
-%% (0, MaxMs]; anything out of range falls back to Default. A shared cap
-%% prevents an operator-set timeout from pinning a semaphore slot indefinitely.
--spec connection_timeout_ms(#{default := pos_integer(), max := pos_integer()}) -> pos_integer().
-connection_timeout_ms(#{default := Default, max := Max}) ->
-    case application:get_env(aws, auth_validation_connection_timeout_ms) of
-        {ok, Ms} when is_integer(Ms), Ms > 0, Ms =< Max -> Ms;
-        _ -> Default
-    end.
 
 %%--------------------------------------------------------------------
 %% Reason lookup

@@ -194,7 +194,7 @@ embedded_v4(_) ->
 %% loopback -- IMDS, link-local, and unspecified stay denied even with the flag
 %% on, so it cannot be used to reach instance metadata.
 classify_denied(IP) ->
-    case is_loopback(IP) andalso allow_private_networks() of
+    case is_loopback(IP) andalso aws_auth_validate_config:allow_private_networks() of
         true -> allow;
         false -> deny
     end.
@@ -202,9 +202,6 @@ classify_denied(IP) ->
 is_loopback({127, _, _, _}) -> true;
 is_loopback({0, 0, 0, 0, 0, 0, 0, 1}) -> true;
 is_loopback(_) -> false.
-
-allow_private_networks() ->
-    application:get_env(aws, auth_validation_allow_private_networks, false) =:= true.
 
 %% Two 16-bit words -> a v4 4-tuple {a,b,c,d}.
 v4_from_words(W1, W2) ->
