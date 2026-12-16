@@ -33,7 +33,32 @@ parse_test_() ->
         {"whitespace", fun() ->
             Response =
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<test>  <example> value</example>\n</test>  \n",
-            Expectation = [{"test", [{"example", "value"}]}],
+            Expectation = [{"test", [{"example", " value"}]}],
+            ?assertEqual(Expectation, aws_lib_xml:parse(Response))
+        end},
+        {"padded value is kept verbatim", fun() ->
+            Response = "<item><key>K</key><value> padded </value></item>",
+            Expectation = [{"item", [{"key", "K"}, {"value", " padded "}]}],
+            ?assertEqual(Expectation, aws_lib_xml:parse(Response))
+        end},
+        {"spaces-only value is kept verbatim", fun() ->
+            Response = "<item><key>K</key><value>   </value></item>",
+            Expectation = [{"item", [{"key", "K"}, {"value", "   "}]}],
+            ?assertEqual(Expectation, aws_lib_xml:parse(Response))
+        end},
+        {"tab-indented elements", fun() ->
+            Response = "<item>\n\t<key>K</key>\n\t<value>v</value>\n</item>",
+            Expectation = [{"item", [{"key", "K"}, {"value", "v"}]}],
+            ?assertEqual(Expectation, aws_lib_xml:parse(Response))
+        end},
+        {"CRLF-indented elements", fun() ->
+            Response = "<item>\r\n  <key>K</key>\r\n  <value>v</value>\r\n</item>",
+            Expectation = [{"item", [{"key", "K"}, {"value", "v"}]}],
+            ?assertEqual(Expectation, aws_lib_xml:parse(Response))
+        end},
+        {"text with an entity reference", fun() ->
+            Response = "<value>a &amp; b</value>",
+            Expectation = [{"value", "a & b"}],
             ?assertEqual(Expectation, aws_lib_xml:parse(Response))
         end},
         {"multiple items", fun() ->

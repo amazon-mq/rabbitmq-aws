@@ -7,7 +7,8 @@
 %%
 %% Contract:
 %%   * An element with only text content and no attributes decodes to
-%%     `{Name, Text}' (a string).
+%%     `{Name, Text}' (a string). Text is kept verbatim, including surrounding
+%%     whitespace; whitespace-only text between child elements is dropped.
 %%   * An element with child elements decodes to `{Name, Children}' where
 %%     Children is a proplist in document order. Repeated same-named siblings
 %%     appear as repeated keys, so a caller that expects a list (e.g. a
@@ -49,9 +50,12 @@ parse(Value) ->
     parse_node(Element).
 
 parse_node(#xmlElement{name = Name, attributes = Attributes, content = Content}) ->
-    Value = parse_content(Content, []),
-    FlatValue = flatten_value(Value, Value),
-    [{atom_to_list(Name), with_attributes(Attributes, FlatValue)}].
+    Value =
+        case lists:all(fun is_text/1, Content) of
+            true -> lists:append([Text || #xmlText{value = Text} <- Content]);
+            false -> flatten_text(parse_content(Content, []), [])
+        end,
+    [{atom_to_list(Name), with_attributes(Attributes, Value)}].
 
 %% Attach parsed attributes to an element's value. With no attributes the value
 %% is returned unchanged (preserving the historical text-or-proplist shape).
@@ -83,20 +87,22 @@ flatten_text([], Value) ->
 flatten_text([{K, V} | T], Accum) when is_list(V) ->
     flatten_text(T, lists:append([{K, V}], Accum));
 flatten_text([H | T], Accum) when is_list(H) ->
-    flatten_text(T, lists:append(T, Accum)).
-
-flatten_value([L], _) when is_list(L) -> L;
-flatten_value(L, _) when is_list(L) -> flatten_text(L, []).
+    flatten_text(T, Accum).
 
 parse_content([], Value) ->
     Value;
 parse_content(#xmlElement{} = Element, Accum) ->
     lists:append(parse_node(Element), Accum);
 parse_content(#xmlText{value = Value}, Accum) ->
-    case string:strip(Value) of
-        "" -> Accum;
-        "\n" -> Accum;
-        Stripped -> lists:append([Stripped], Accum)
+    case is_whitespace(Value) of
+        true -> Accum;
+        false -> lists:append([Value], Accum)
     end;
 parse_content([H | T], Accum) ->
     parse_content(T, parse_content(H, Accum)).
+
+is_text(#xmlText{}) -> true;
+is_text(_) -> false.
+
+is_whitespace(Text) ->
+    lists:all(fun(C) -> lists:member(C, " \t\r\n") end, Text).
