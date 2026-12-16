@@ -541,6 +541,45 @@ signing_failure_retries_test_() ->
         ]
     }.
 
+api_post_request_with_credentials_test_() ->
+    {
+        foreach,
+        fun() ->
+            setup(),
+            meck:new(gun, []),
+            meck:new(aws_lib_config, [passthrough]),
+            [gun, aws_lib_config]
+        end,
+        fun(Mods) ->
+            teardown(ok),
+            meck:unload(Mods)
+        end,
+        [
+            {"signs with expired credentials instead of refreshing them", fun() ->
+                State0 = set_test_credentials(
+                    "AKIDEXAMPLE",
+                    "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+                    undefined,
+                    {{2016, 4, 1}, {12, 0, 0}}
+                ),
+                {ok, State} = aws_lib:set_region("us-east-1", State0),
+                meck:expect(gun, open, fun(_, _, _) -> {ok, pid} end),
+                meck:expect(gun, close, fun(_) -> ok end),
+                meck:expect(gun, await_up, fun(_, _) -> {ok, protocol} end),
+                meck:expect(gun, post, fun(_Pid, "/", _Headers, _Body, _Opts) -> nofin end),
+                meck:expect(gun, await, fun(_Pid, _, _) ->
+                    {response, nofin, 200, [{<<"content-type">>, <<"application/json">>}]}
+                end),
+                meck:expect(gun, await_body, fun(_Pid, _, _) -> {ok, <<"{\"pass\": true}">>} end),
+                ?assertMatch(
+                    {ok, [{"pass", true}], _},
+                    aws_lib:api_post_request_with_credentials("sts", "/", "", [], State)
+                ),
+                ?assertEqual(0, meck:num_calls(aws_lib_config, credentials, '_'))
+            end}
+        ]
+    }.
+
 sign_headers_test_() ->
     {
         foreach,
