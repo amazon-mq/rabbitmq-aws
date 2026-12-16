@@ -404,7 +404,7 @@ ini_parse_line_parts(_, [RawKey]) ->
 ini_parse_lines([], _, _, Settings) ->
     Settings;
 ini_parse_lines([H | T], SectionName, Parent, Settings) ->
-    case ini_line_type(string:trim(binary_to_list(H))) of
+    case ini_line_type(string:trim(unicode:characters_to_list(H))) of
         comment ->
             ini_parse_lines(T, SectionName, Parent, Settings);
         {section, NewSectionName} ->
@@ -461,7 +461,7 @@ ini_parse_section(Line, SectionName, Parent, Settings) ->
 %%      ini_parse_line_parts/2.
 %% @end
 ini_split_line(Line) ->
-    Stripped = string:strip(binary_to_list(Line)),
+    Stripped = string:strip(unicode:characters_to_list(Line)),
     case string:str(Stripped, "=") of
         0 ->
             [Stripped];
@@ -941,12 +941,17 @@ profile(false) -> ?DEFAULT_PROFILE;
 profile(Value) -> Value.
 
 -spec read_file(string()) -> {'ok', [binary()]} | {error, Reason :: atom()}.
-%% @doc Read the specified file, returning the contents as a list of strings.
+%% @doc Read the specified UTF-8 file, returning the contents as a list of lines.
 %% @end
 read_file(Path) ->
     case file:read_file(Path) of
         {ok, Binary} ->
-            {ok, re:split(Binary, <<"\r\n|\n">>, [{return, binary}])};
+            case unicode:characters_to_list(Binary) of
+                Chars when is_list(Chars) ->
+                    {ok, re:split(Binary, <<"\r\n|\n">>, [{return, binary}])};
+                _ ->
+                    {error, invalid_utf8}
+            end;
         {error, _} = Error ->
             Error
     end.

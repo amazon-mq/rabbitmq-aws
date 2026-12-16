@@ -154,6 +154,13 @@ config_file_data_test_() ->
                 aws_lib_config:ini_parse_lines(Lines, none, none, [])
             )
         end},
+        {"non-ASCII profile name", fun() ->
+            Lines = [<<"[profile Å]"/utf8>>, <<"region = eu-north-1">>],
+            ?assertEqual(
+                [{"profile Å", [{region, "eu-north-1"}]}],
+                aws_lib_config:ini_parse_lines(Lines, none, none, [])
+            )
+        end},
         {"empty section", fun() ->
             ?assertEqual(
                 [{"default", []}],
@@ -608,6 +615,15 @@ profile_test_() ->
 
 read_file_test_() ->
     [
+        {"invalid UTF-8", fun() ->
+            Path = filename:join([filename:absname("."), "invalid_utf8.ini"]),
+            ok = file:write_file(Path, <<"[default]\nregion = \xff\n">>),
+            try
+                ?assertEqual({error, invalid_utf8}, aws_lib_config:read_file(Path))
+            after
+                file:delete(Path)
+            end
+        end},
         {"file does not exist", fun() ->
             ?assertEqual(
                 {error, enoent},
