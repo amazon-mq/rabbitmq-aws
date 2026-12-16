@@ -8,7 +8,7 @@
 
 %% API exports
 -export([
-    new/0, new/1,
+    new/0, new/1, new/2,
     get_region/1,
     set_region/2,
     get_timeout/1,
@@ -28,6 +28,7 @@
     local_time/0,
     api_get_request/3,
     api_post_request/5,
+    api_post_request_with_credentials/5,
     endpoint/4,
     sign_headers/10,
     instance_volumes/1,
@@ -62,6 +63,12 @@ new() ->
 %% @end
 new(Region) ->
     #aws_state{credentials = undefined, config = #aws_config{region = Region}}.
+
+-spec new(Credentials :: aws_credentials(), Config :: aws_config()) -> aws_state().
+%% @doc Create a new AWS state with the specified credentials and config.
+%% @end
+new(Credentials, Config) ->
+    #aws_state{credentials = Credentials, config = Config}.
 
 -spec get_region(State :: aws_state()) -> {ok, region()} | {error, undefined}.
 %% @doc Get the region from the state.
@@ -322,11 +329,21 @@ ensure_credentials_valid(State) ->
     State :: aws_state()
 ) -> {ok, {headers(), term()}, aws_state()} | result_error().
 perform_request_direct(Service, Method, Headers, Path, Body, Options, Host, State0) ->
-    case prepare_signed_request(Service, Method, Headers, Path, Body, Options, Host, State0) of
-        {ok, URI, SignedHeaders, Options1, State1} ->
+    State1 =
+        case has_credentials(State0) of
+            false ->
+                case refresh_credentials(State0) of
+                    {ok, S} -> S;
+                    {error, _} -> State0
+                end;
+            true ->
+                State0
+        end,
+    case prepare_signed_request(Service, Method, Headers, Path, Body, Options, Host, State1) of
+        {ok, URI, SignedHeaders, Options1, State2} ->
             case gun_request(Method, URI, SignedHeaders, Body, Options1) of
                 {ok, Response} ->
-                    {ok, Response, State1};
+                    {ok, Response, State2};
                 Error ->
                     Error
             end;
@@ -346,24 +363,12 @@ perform_request_direct(Service, Method, Headers, Path, Body, Options, Host, Stat
 ) ->
     {ok, URI :: string(), headers(), http_options(), aws_state()}
     | {error, term()}.
-%% Ensure credentials, resolve the region, build the endpoint URI, and sign the
-%% request headers. Shared by the one-shot path (perform_request_direct/8) and
-%% the connection-reusing retry path (perform_request_reuse/8); it performs no
-%% network I/O of its own beyond a possible credential refresh.
-prepare_signed_request(Service, Method, Headers, Path, Body, Options, Host, State0) ->
-    % Ensure we have credentials
-    State1 =
-        case has_credentials(State0) of
-            false ->
-                case refresh_credentials(State0) of
-                    {ok, S} -> S;
-                    {error, _} -> State0
-                end;
-            true ->
-                State0
-        end,
-
-    % Get credentials and region from state
+%% Resolve the region, build the endpoint URI, and sign the request headers
+%% with the credentials already in the state. Shared by the one-shot path
+%% (perform_request_direct/8) and the connection-reusing retry path
+%% (perform_request_reuse/8); it performs no network I/O and never refreshes
+%% credentials.
+prepare_signed_request(Service, Method, Headers, Path, Body, Options, Host, State1) ->
     case State1#aws_state.credentials of
         #aws_credentials{
             access_key = AccessKey,
@@ -610,6 +615,31 @@ api_post_request(Service, Path, Body, Headers, State) ->
         State
     ).
 
+-spec api_post_request_with_credentials(
+    Service :: string(),
+    Path :: path(),
+    Body :: body(),
+    Headers :: headers(),
+    State :: aws_state()
+) -> {ok, list(), aws_state()} | {error, term(), aws_state()}.
+%% @doc Like api_post_request/5, but sign with the credentials already in the
+%%      state and never refresh them. Credential resolution uses this for its own
+%%      STS requests, since a refresh there would start resolving credentials
+%%      again.
+%% @end
+api_post_request_with_credentials(Service, Path, Body, Headers, State) ->
+    api_request_with_retries(
+        Service,
+        post,
+        Path,
+        Body,
+        Headers,
+        ?MAX_RETRIES,
+        ?BACKOFF_BASE_MILLIS,
+        fun(S) -> {ok, S} end,
+        State
+    ).
+
 -spec instance_volumes(State :: aws_state()) -> {ok, volumes_list(), aws_state()} | {error, term()}.
 %% @doc Return the EBS volumes attached to the current instance from the EC2 API.
 %% @end
@@ -658,6 +688,37 @@ instance_volumes(State0 = #aws_state{config = Config0}) ->
 %% (issue #81); with_retries skips the sleep before the final attempt.
 %% @end
 api_request_with_retries(Service, Method, Path, Body, Headers, Retries, BackoffBase, State) ->
+    api_request_with_retries(
+        Service,
+        Method,
+        Path,
+        Body,
+        Headers,
+        Retries,
+        BackoffBase,
+        fun ensure_credentials_valid/1,
+        State
+    ).
+
+-spec api_request_with_retries(
+    Service :: string(),
+    Method :: method(),
+    Path :: path(),
+    Body :: body(),
+    Headers :: headers(),
+    Retries :: integer(),
+    BackoffBase :: integer(),
+    EnsureCredentials :: fun((aws_state()) -> {ok, aws_state()} | {error, term()}),
+    State :: aws_state()
+) ->
+    {ok, list(), aws_state()} | {error, term(), aws_state()}.
+%% The credential check is passed in, not called directly, so that
+%% api_post_request_with_credentials/5 has no static call path into
+%% refresh_credentials/1, which would form a call cycle through
+%% aws_lib_config and aws_iam.
+api_request_with_retries(
+    Service, Method, Path, Body, Headers, Retries, BackoffBase, EnsureCredentials, State
+) ->
     %% Open a single connection and reuse it across the whole retry sequence
     %% instead of opening a fresh TCP+TLS connection per attempt (issue #91).
     %% When the state carries a reuse_conn (cross-request reuse, issue #107),
@@ -667,7 +728,7 @@ api_request_with_retries(Service, Method, Path, Body, Headers, Retries, BackoffB
     Ctx0 = {State, Conn0, undefined},
 
     AttemptFun = fun({State0, ConnIn, PrevError}) ->
-        case ensure_credentials_valid(State0) of
+        case EnsureCredentials(State0) of
             {ok, State1} ->
                 {Result, Conn1, Verdict} =
                     perform_request_reuse(Service, Method, Headers, Path, Body, [], State1, ConnIn),

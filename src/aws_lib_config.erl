@@ -916,10 +916,7 @@ perform_assume_role(RoleArn, SectionData, SourceCreds, Config, _Visited) ->
                     _ -> Opts0#{external_id => ExternalId}
                 end,
             %% Build a State with the source credentials for signing
-            State = #aws_state{
-                credentials = SourceCreds,
-                config = Config
-            },
+            State = aws_lib:new(SourceCreds, Config),
             StartTime = erlang:monotonic_time(millisecond),
             ?LOG_INFO(
                 "Credential chain: assuming role ~ts (session=~ts)",

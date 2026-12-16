@@ -24,17 +24,12 @@
 assume_role(RoleArn, State) when is_binary(RoleArn) ->
     assume_role(binary_to_list(RoleArn), State);
 assume_role(RoleArn, State) ->
-    case assume_role(RoleArn, #{}, State) of
-        {ok, Creds} ->
-            {ok, State1} = aws_lib:set_credentials(
-                Creds#aws_credentials.access_key,
-                Creds#aws_credentials.secret_key,
-                Creds#aws_credentials.security_token,
-                State
-            ),
-            {ok, State1};
-        {error, _} = Error ->
-            Error
+    {Body, Headers} = assume_role_request(RoleArn, #{}),
+    case aws_lib:api_post_request("sts", "/", Body, Headers, State) of
+        {ok, ResponseBody, State1} ->
+            parse_assume_role_response(ResponseBody, State1);
+        {error, Reason, _State1} ->
+            {error, Reason}
     end.
 
 -spec assume_role(string() | binary(), map(), aws_lib:aws_state()) ->
@@ -53,6 +48,15 @@ assume_role(RoleArn, State) ->
 assume_role(RoleArn, Opts, State) when is_binary(RoleArn) ->
     assume_role(binary_to_list(RoleArn), Opts, State);
 assume_role(RoleArn, Opts, State) ->
+    {Body, Headers} = assume_role_request(RoleArn, Opts),
+    case aws_lib:api_post_request_with_credentials("sts", "/", Body, Headers, State) of
+        {ok, ResponseBody, _State1} ->
+            parse_assume_role_credentials(ResponseBody);
+        {error, Reason, _State1} ->
+            {error, Reason}
+    end.
+
+assume_role_request(RoleArn, Opts) ->
     SessionName = maps:get(
         role_session_name,
         Opts,
@@ -60,14 +64,11 @@ assume_role(RoleArn, Opts, State) ->
     ),
     ExternalId = maps:get(external_id, Opts, undefined),
     Body = build_assume_role_body(RoleArn, SessionName, ExternalId),
-
     BaseHeaders = [
         {"content-type", "application/x-www-form-urlencoded"},
         {"accept", "application/json"}
     ],
-
-    Headers = aws_sts:add_custom_headers(BaseHeaders),
-    make_request_return_creds(Body, Headers, State).
+    {Body, aws_sts:add_custom_headers(BaseHeaders)}.
 
 %% @doc Build the URL-encoded form body for the AssumeRole POST request.
 %% Includes ExternalId only when explicitly provided (never defaulted --
@@ -108,14 +109,6 @@ parse_assume_role_credentials(Body) ->
         expiration = Expiration
     },
     {ok, Creds}.
-
-make_request_return_creds(Body, Headers, State) ->
-    case aws_lib:api_post_request("sts", "/", Body, Headers, State) of
-        {ok, ResponseBody, _State1} ->
-            parse_assume_role_credentials(ResponseBody);
-        {error, Reason, _State1} ->
-            {error, Reason}
-    end.
 
 -spec parse_assume_role_response(any(), aws_lib:aws_state()) ->
     {ok, aws_lib:aws_state()} | {error, term()}.
