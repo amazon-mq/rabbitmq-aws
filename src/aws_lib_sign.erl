@@ -8,7 +8,7 @@
 -module(aws_lib_sign).
 
 %% API
--export([headers/1, headers/2, request_hash/5]).
+-export([headers/1, headers/2, request_hash/5, uri_encode/1]).
 
 %% Export all for unit tests
 -ifdef(TEST).
