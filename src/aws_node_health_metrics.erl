@@ -126,8 +126,8 @@ read_worker() ->
         %% silently absent" with nothing in the logs.
         Class:Reason:Stack ->
             ?AWS_LOG_ERROR(
-                "node_health metrics: unexpected ~p:~p reading worker; emitting no families~n~p",
-                [Class, Reason, Stack]
+                "node_health metrics: unexpected ~p:~ts reading worker; emitting no families~n~p",
+                [Class, aws_log:format_term(Reason), aws_log:stack_without_args(Stack)]
             ),
             unavailable
     end.

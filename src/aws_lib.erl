@@ -694,10 +694,8 @@ api_request_with_retries(Service, Method, Path, Body, Headers, Retries, BackoffB
                         case Response of
                             {_, Payload} ->
                                 ?AWS_LOG_WARNING(
-                                    "Failed AWS request: ~ts~nResponse: ~tp",
-                                    [
-                                        Path, Payload
-                                    ]
+                                    "Failed AWS request: ~ts~nResponse: ~ts",
+                                    [Path, aws_log:format_term(Payload)]
                                 );
                             _ ->
                                 ok

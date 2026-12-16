@@ -29,9 +29,11 @@ process_arns() ->
                 ?AWS_LOG_ERROR("~tp", [Error])
         end
     catch
+        %% The reason and the stacktrace arguments can hold resolved ARN data.
         Class:Reason:Stacktrace ->
-            ?AWS_LOG_ERROR("~tp", [{Class, Reason}]),
-            ?AWS_LOG_ERROR("~tp", [Stacktrace])
+            ?AWS_LOG_ERROR("~tp:~tp~n~tp", [
+                Class, aws_log:reason_tag(Reason), aws_log:stack_without_args(Stacktrace)
+            ])
     end.
 
 maybe_assume_role({arn_config, ArnConfig, State}) when is_list(ArnConfig) ->
