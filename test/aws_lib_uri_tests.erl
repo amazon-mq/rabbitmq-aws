@@ -81,6 +81,18 @@ transport_test_() ->
         end}
     ].
 
+scheme_test_() ->
+    [
+        {"scheme is lowercased", fun() ->
+            {ok, U} = aws_lib_uri:parse("HTTP://127.0.0.1/x"),
+            ?assertEqual("http", aws_lib_uri:scheme(U))
+        end},
+        {"no scheme", fun() ->
+            {ok, U} = aws_lib_uri:parse("//127.0.0.1/x"),
+            ?assertEqual("", aws_lib_uri:scheme(U))
+        end}
+    ].
+
 %% Malformed input must return an error tuple, never crash (issue #100).
 parse_malformed_test_() ->
     [
