@@ -673,7 +673,7 @@ api_request_with_retries(Service, Method, Path, Body, Headers, Retries, BackoffB
                     perform_request_reuse(Service, Method, Headers, Path, Body, [], State1, ConnIn),
                 case Result of
                     {ok, {_RespHeaders, Payload}, State2} ->
-                        ?LOG_DEBUG("AWS request: ~ts~nResponse: ~tp", [Path, Payload]),
+                        ?LOG_DEBUG("AWS request succeeded: ~ts", [Path]),
                         State3 = finish_conn(Conn1, State2),
                         %% finish_conn/2 has reconciled the connection into
                         %% State3; drop it from the carried context so the outer

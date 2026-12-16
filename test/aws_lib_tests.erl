@@ -4,6 +4,8 @@
 
 -include("aws_lib.hrl").
 
+-export([log/2]).
+
 %% Test helper functions
 setup() ->
     application:ensure_all_started(aws_lib),
@@ -589,6 +591,27 @@ api_get_request_test_() ->
                 ?assertEqual([{"data", "value"}], Body),
                 ?assert(is_record(State1, aws_state)),
                 meck:validate(gun)
+            end},
+            {"a successful response payload is not logged", fun() ->
+                State0 = set_test_credentials("Key", "AccessKey", undefined, {
+                    {3016, 4, 1}, {12, 0, 0}
+                }),
+                {ok, State} = aws_lib:set_region("us-east-1", State0),
+                meck:expect(gun, open, fun(_, _, _) -> {ok, pid} end),
+                meck:expect(gun, close, fun(_) -> ok end),
+                meck:expect(gun, await_up, fun(_, _) -> {ok, protocol} end),
+                meck:expect(gun, get, fun(_Pid, _Path, _Headers) -> nofin end),
+                meck:expect(gun, await, fun(_Pid, _, _) ->
+                    {response, nofin, 200, [{<<"content-type">>, <<"application/json">>}]}
+                end),
+                meck:expect(gun, await_body, fun(_Pid, _, _) ->
+                    {ok, <<"{\"SecretString\": \"s3cr3t\"}">>}
+                end),
+                Messages = capture_log(fun() ->
+                    {ok, _, _} = aws_lib:api_get_request("AWS", "API", State)
+                end),
+                ?assert(lists:any(fun(M) -> string:find(M, "API") =/= nomatch end, Messages)),
+                ?assertNot(lists:any(fun(M) -> string:find(M, "s3cr3t") =/= nomatch end, Messages))
             end},
             {"AWS service API request failed - API error with persistent failure", fun() ->
                 State0 = set_test_credentials("ExpiredKey", "ExpiredAccessKey", undefined, {
@@ -1371,3 +1394,28 @@ backoff_between_attempts_only_test_() ->
             end}
         ]
     }.
+
+capture_log(Fun) ->
+    #{level := Level} = logger:get_primary_config(),
+    ok = logger:set_primary_config(level, debug),
+    ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{pid => self()}}),
+    try
+        Fun(),
+        collect_log([])
+    after
+        logger:remove_handler(?MODULE),
+        logger:set_primary_config(level, Level)
+    end.
+
+collect_log(Acc) ->
+    receive
+        {log, Message} -> collect_log([Message | Acc])
+    after 0 -> lists:reverse(Acc)
+    end.
+
+log(#{msg := {string, String}}, #{config := #{pid := Pid}}) ->
+    Pid ! {log, unicode:characters_to_list(String)};
+log(#{msg := {report, _}}, _) ->
+    ok;
+log(#{msg := {Format, Args}}, #{config := #{pid := Pid}}) ->
+    Pid ! {log, lists:flatten(io_lib:format(Format, Args))}.
