@@ -945,13 +945,12 @@ perform_assume_role(RoleArn, SectionData, SourceCreds, Config, _Visited) ->
 resolve_session_name(SectionData) ->
     case proplists:get_value(role_session_name, SectionData, undefined) of
         undefined ->
-            %% Derive from profile name. The derived name "rabbitmq-aws-<profile>"
-            %% is always valid because profile names come from the INI regex
-            %% which only allows [\w\s+\-_]. We use "session" as a fallback
-            %% that is guaranteed to be valid.
             SourceProfile = proplists:get_value(source_profile, SectionData, "session"),
             DerivedName = "rabbitmq-aws-" ++ ensure_string(SourceProfile),
-            {ok, DerivedName};
+            case validate_session_name(DerivedName) of
+                true -> {ok, DerivedName};
+                false -> {ok, "rabbitmq-aws-session"}
+            end;
         Name ->
             NameStr = ensure_string(Name),
             case validate_session_name(NameStr) of
@@ -969,10 +968,13 @@ resolve_session_name(SectionData) ->
 
 %% Validate that a session name matches the STS pattern: 2-64 chars from [\w+=,.@-]
 validate_session_name(Name) ->
-    case re:run(Name, ?ROLE_SESSION_NAME_PATTERN, [{capture, none}]) of
-        match -> true;
-        nomatch -> false
-    end.
+    Length = length(Name),
+    Length >= 2 andalso Length =< 64 andalso lists:all(fun is_session_name_char/1, Name).
+
+is_session_name_char(C) when C >= $a, C =< $z -> true;
+is_session_name_char(C) when C >= $A, C =< $Z -> true;
+is_session_name_char(C) when C >= $0, C =< $9 -> true;
+is_session_name_char(C) -> lists:member(C, "_+=,.@-").
 
 %% Look up a profile section from both the credentials file and the config file.
 %% Credentials file uses bare [Name]; config file uses [profile Name].

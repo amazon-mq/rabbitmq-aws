@@ -1105,6 +1105,22 @@ session_name_validation_test_() ->
             LongName = lists:duplicate(65, $a),
             ?assertNot(aws_lib_config:validate_session_name(LongName))
         end},
+        {"non-ASCII letters are invalid", fun() ->
+            ?assertNot(aws_lib_config:validate_session_name("session-Å")),
+            ?assertNot(aws_lib_config:validate_session_name("session-Ω"))
+        end},
+        {"derived name falls back when the profile name is invalid", fun() ->
+            ?assertEqual(
+                {ok, "rabbitmq-aws-session"},
+                aws_lib_config:resolve_session_name([{source_profile, "my profile"}])
+            )
+        end},
+        {"derived name uses a valid profile name", fun() ->
+            ?assertEqual(
+                {ok, "rabbitmq-aws-dev.team"},
+                aws_lib_config:resolve_session_name([{source_profile, "dev.team"}])
+            )
+        end},
         {"exactly 64 chars is valid", fun() ->
             Name64 = lists:duplicate(64, $a),
             ?assert(aws_lib_config:validate_session_name(Name64))
