@@ -479,6 +479,22 @@ peer_allowed_rebound_to_6to4_imds_blocked_test() ->
 peer_allowed_error_blocked_test() ->
     ?assertEqual(blocked, aws_auth_validate_ldap:peer_allowed({error, einval})).
 
+ldap_validate_servers_limit_test_() ->
+    Servers = fun(N) -> [<<"8.8.8.8">> || _ <- lists:seq(1, N)] end,
+    [
+        ?_assertEqual(
+            {error, input_invalid, <<"servers must have at most 16 entries">>},
+            aws_auth_validate_ldap:validate(base_body(#{<<"servers">> => Servers(17)}))
+        ),
+        %% An invalid port is reported, so 16 servers passed the servers step.
+        ?_assertEqual(
+            {error, input_invalid, <<"port must be an integer in 1..65535">>},
+            aws_auth_validate_ldap:validate(
+                base_body(#{<<"servers">> => Servers(16), <<"port">> => 0})
+            )
+        )
+    ].
+
 ldap_validate_rejects_private_server_test() ->
     Body = base_body(#{<<"servers">> => [<<"169.254.169.254">>]}),
     ?assertMatch({error, input_invalid, _}, aws_auth_validate_ldap:validate(Body)).

@@ -115,7 +115,12 @@
     <<"tlsv1">>
 ]).
 
+%% `eldap:open/2' tries the servers one after another, each with the connection
+%% timeout, so the list length bounds how long one request can hold a slot.
+-define(MAX_SERVERS, 16).
+
 -define(REASON_BAD_SERVERS, <<"servers must be a non-empty list of non-empty strings">>).
+-define(REASON_TOO_MANY_SERVERS, <<"servers must have at most 16 entries">>).
 -define(REASON_BLOCKED_SERVER,
     <<"one or more server addresses resolve to a blocked network range">>
 ).
@@ -289,6 +294,8 @@ parse_input([Step | Rest], Body, Acc0) ->
 
 parse_servers(Body, Acc) ->
     case maps:get(<<"servers">>, Body, undefined) of
+        Servers when is_list(Servers), length(Servers) > ?MAX_SERVERS ->
+            {error, input_invalid, ?REASON_TOO_MANY_SERVERS};
         Servers when is_list(Servers), Servers =/= [] ->
             case lists:all(fun is_nonempty_binary/1, Servers) of
                 true ->
