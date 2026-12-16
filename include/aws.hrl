@@ -8,7 +8,7 @@
 -define(AWS_LOG_DOMAIN, [rabbitmq, aws]).
 
 -define(AWS_LOG_DEBUG(Arg),
-    ?LOG_DEBUG(?MODULE_STRING ": ~tp", [Arg], #{domain => ?AWS_LOG_DOMAIN})
+    ?LOG_DEBUG(?MODULE_STRING ": ~ts", [Arg], #{domain => ?AWS_LOG_DOMAIN})
 ).
 
 -define(AWS_LOG_DEBUG(Fmt, Args),
@@ -24,7 +24,7 @@
 ).
 
 -define(AWS_LOG_ERROR(Arg),
-    ?LOG_ERROR(?MODULE_STRING ": ~tp", [Arg], #{domain => ?AWS_LOG_DOMAIN})
+    ?LOG_ERROR(?MODULE_STRING ": ~ts", [Arg], #{domain => ?AWS_LOG_DOMAIN})
 ).
 
 -define(AWS_LOG_ERROR(Fmt, Args),
