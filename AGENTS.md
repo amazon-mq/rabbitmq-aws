@@ -1,0 +1,49 @@
+# Instructions for AI Agents
+
+This repository is `amazon-mq/rabbitmq-aws`, a RabbitMQ plugin. It's usually checked out as `deps/aws` inside a `rabbitmq-server` tree, but it's an independent repository with its own conventions. Don't apply the parent repository's `AGENTS.md` or `CLAUDE.md` here. Follow this file, `AGENTS-aws_lib.md` for the `aws_lib*` modules, `CONTRIBUTING.md`, and the style of the code and docs you're editing.
+
+## Before you start
+
+- `README.md`: what the plugin does and how it's configured
+- `CODEBASE_SUMMARY.md`: the modules and how they fit together
+- `AGENTS-aws_lib.md` and `README-aws_lib.md`: the `aws_lib` AWS client, which is meant to stay a standalone library with no dependency on the rest of the plugin
+- `AUTH_VALIDATION.md`: the auth configuration validation endpoint
+- `NODE_HEALTH.md` and `NODE_HEALTH_TESTING.md`: node health detection
+
+## Building and testing
+
+Run these from this directory, inside a `rabbitmq-server` checkout:
+
+```bash
+make                                 # compile
+make eunit                           # all EUnit tests
+make EUNIT_MODS=aws_lib_tests eunit  # one EUnit module
+make ct-aws_auth_validate_http       # one Common Test suite
+make dialyze
+make xref
+```
+
+All Erlang code must pass `erlfmt -c`. Run `erlfmt -w` on every `.erl` and `.hrl` file you edit.
+
+CI builds and tests against RabbitMQ `v3.13.7`, `v4.2.x`, `v4.3.x`, `v4.4.x` and `main`. The `v3.13.7` leg runs on Erlang/OTP 26, so don't rely on an OTP 27 or later API, or on an option that only recent OTP patch releases accept, without checking it there.
+
+## Code conventions
+
+- Every source file under `src/`, `include/` and `test/` starts with the Amazon copyright header, and CI checks it. `test/config_schema_SUITE.erl` is the only exception, because it comes from RabbitMQ under the MPL 2.0
+- Log through the `?AWS_LOG_*` macros in `include/aws.hrl`, which set the `[rabbitmq, aws]` logger domain. Use `~ts` for strings and `~tp` for terms
+- Never log a credential, a resolved ARN value, a secret or a raw request body
+- Keep binaries, byte lists and code point lists apart. `binary_to_list/1` gives UTF-8 bytes, while `os:getenv/1` and `unicode:characters_to_list/1` give code points. Pass the `unicode` option to `re` when the subject can hold non-ASCII text
+- Read a feature's application environment in that feature's `*_config` module, as `aws_node_health_config` and `aws_auth_validate_config` do
+- Each confirmed bug gets a test that fails without the fix
+
+## Writing documentation
+
+- One line per paragraph, no hard wrapping
+- `-` for bullets, and no full stop at the end of a list item
+- Wrap module, function, file and key names in backticks, and give functions their arity: `aws_lib:new/1`
+- Plain, short sentences
+
+## Git and pull requests
+
+- Branch from `main` and open pull requests against `main`
+- Pull requests are merged with a merge commit
