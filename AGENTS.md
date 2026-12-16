@@ -47,3 +47,4 @@ CI builds and tests against RabbitMQ `v3.13.7`, `v4.2.x`, `v4.3.x`, `v4.4.x` and
 
 - Branch from `main` and open pull requests against `main`
 - Pull requests are merged with a merge commit
+- A change users will notice adds its note to `docs/release-notes/<version>.md` in the same commit and carries the `release-notes` label. See `RELEASE.md`

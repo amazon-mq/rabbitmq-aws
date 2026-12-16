@@ -1,5 +1,17 @@
 # `amazon-mq/rabbitmq-aws` release process
 
+## Release notes
+
+User-visible behavior changes (changed limits, compatibility impact, anything an operator has to act on) live in `docs/release-notes/X.Y.Z.md`. A pull request that makes such a change adds its note to that file in the same commit as the change, and carries the `release-notes` label.
+
+Nothing enforces the pairing. Before cutting a release, list the labelled pull requests and check each one against the file, then commit any note that is missing:
+
+```
+gh pr list --repo amazon-mq/rabbitmq-aws --state merged --search 'milestone:X.Y.Z label:release-notes' --json number,title,url
+```
+
+## Cut the release
+
 Here are the commands to run when releasing a new version of this project:
 
 ```
@@ -38,7 +50,7 @@ make
 make -C deps/aws
 make -C deps/aws DIST_AS_EZS=1 dist
 cd deps/aws
-gh release create "$VER" --verify-tag --title "rabbitmq-aws $VER" --latest --generate-notes "./plugins/aws-$VER.ez"
+gh release create "$VER" --verify-tag --title "rabbitmq-aws $VER" --latest --notes-file "docs/release-notes/$VER.md" --generate-notes "./plugins/aws-$VER.ez"
 ```
 
 - (Optional) Update generated release on GitHub to add GitHub milestone
