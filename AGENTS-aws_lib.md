@@ -8,7 +8,7 @@ Originally forked from [gmr/httpc-aws](https://github.com/gmr/httpc-aws).
 
 aws_lib exists to be vendored **inside the RabbitMQ broker** to back Amazon MQ plugins that touch a handful of services (S3, STS, ACM-PCA, Secrets Manager, EC2). It is deliberately **not** a general-purpose AWS SDK.
 
-**Hard constraint:** the dependency footprint must stay minimal. The only third-party deps are `gun` and `thoas`, both already in RabbitMQ's dependency set, so aws_lib adds zero new vendored dependencies to the broker. This is the dominant design constraint - it is the reason aws_lib exists rather than using [aws-erlang](https://github.com/aws-beam/aws-erlang) or [erlcloud](https://github.com/erlcloud/erlcloud), both of which are excellent but carry dependency footprints that cannot go inside the broker.
+**Hard constraint:** the dependency footprint must stay minimal. It uses `gun` for HTTP and `rabbit_json` from `rabbit_common` for JSON, both already in the broker, so aws_lib adds zero new vendored dependencies to the broker. This is the dominant design constraint - it is the reason aws_lib exists rather than using [aws-erlang](https://github.com/aws-beam/aws-erlang) or [erlcloud](https://github.com/erlcloud/erlcloud), both of which are excellent but carry dependency footprints that cannot go inside the broker.
 
 **Evaluating feature requests:** the test is "does the thing aws_lib exists to do need it?" - not "does erlcloud / aws-erlang have it?" Those libraries are useful references for finding bugs and validating approaches, but feature parity with them is explicitly a non-goal. Reaching for parity turns a focused core into a second-rate SDK and inflates the dependency surface that aws_lib was created to avoid.
 
@@ -40,8 +40,7 @@ Checked in order by `aws_lib_config:credentials/1`:
 
 ### HTTP Client
 
-Uses Gun (HTTP/1.1 and HTTP/2). One-shot request lifecycle:
-- `request/6-8` opens connection, makes request, closes connection
+Uses Gun (HTTP/1.1 and HTTP/2). `aws_lib_httpc` owns the request lifecycle. By default each request opens a connection, sends the request and closes the connection. After `aws_lib:enable_connection_reuse/1`, requests to the same host and port share one connection held in `aws_state()` until `aws_lib:close_reuse_connection/1`.
 
 ### Retry Logic
 
@@ -55,9 +54,12 @@ Uses Gun (HTTP/1.1 and HTTP/2). One-shot request lifecycle:
 | `aws_lib_config` | Credential/region loading from env, files, and IMDS; INI parsing; IMDSv2 token management |
 | `aws_lib_sign` | AWS Signature Version 4: canonical request, signing key derivation, authorization header |
 | `aws_lib_ops` | Higher-level EC2 operations: create/delete EBS snapshots |
-| `aws_lib_json` | JSON decoding via thoas, converts to proplists with string keys |
+| `aws_lib_httpc` | The Gun request lifecycle: open, request, close, response shaping |
+| `aws_lib_response` | Formats responses, decodes bodies by content type, classifies failures as retriable or not |
+| `aws_lib_retry` | The retry loop: attempt sequencing, backoff sleep, exhaustion |
+| `aws_lib_json` | JSON decoding via `rabbit_json`, converts to proplists with string keys |
 | `aws_lib_xml` | XML parsing via xmerl, converts to nested proplists |
-| `aws_lib_uri` | URI build/parse using `uri_string`, `#uri{}` record |
+| `aws_lib_uri` | URI parsing using `uri_string`, behind the opaque `aws_lib_uri:uri()` type |
 
 ### Module Boundaries
 
@@ -94,22 +96,11 @@ make t=aws_lib_tests eunit
 
 ## Dependencies
 
-- **gun** (git, ninenines/gun) - HTTP client
-- **thoas** (hex, v1.2.1) - JSON decoding
-- **meck** (hex, v1.1.0) - Test mocking (TEST_DEPS only)
+- **gun** - HTTP client, from the `rabbitmq-server` tree
+- **rabbit_common** - `rabbit_json` for JSON decoding
+- **meck** (hex, v1.0.0) - Test mocking (TEST_DEPS only)
 - **LOCAL_DEPS:** crypto, inets, ssl, xmerl, public_key
 
 ## Configuration
 
 Application env `aws_prefer_imdsv2` (default: `true`) controls whether IMDSv2 is attempted before IMDSv1. Also exposed via Cuttlefish schema at `priv/schema/aws.schema` as `aws.arns.prefer_imdsv2` for RabbitMQ integration (the bare `aws.prefer_imdsv2` key belongs to the `rabbitmq_aws` library).
-
-## Known Issues
-
-1. **`aws_lib_all_tests.erl`** references `aws_lib_app_tests` and `aws_lib_sup_tests` which no longer exist (removed when OTP application structure was removed). The runner will fail if invoked directly; use `make eunit` instead.
-
-2. **`include/aws_lib.hrl` lines 49-52** contain unused ETS table defines left over from the old architecture:
-   ```erlang
-   -define(AWS_CREDENTIALS_TABLE, aws_credentials).
-   %% TODO LRB
-   %% -define(AWS_CONFIG_TABLE, aws_config).
-   ```

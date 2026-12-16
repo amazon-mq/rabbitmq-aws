@@ -36,7 +36,7 @@ cd rabbitmq-server_4.2.0
 git clone --branch "$VER" https://github.com/amazon-mq/rabbitmq-aws.git deps/aws
 make
 make -C deps/aws
-make -C DIST_AS_EZS deps/aws dist
+make -C deps/aws DIST_AS_EZS=1 dist
 cd deps/aws
 gh release create "$VER" --verify-tag --title "rabbitmq-aws $VER" --latest --generate-notes "./plugins/aws-$VER.ez"
 ```

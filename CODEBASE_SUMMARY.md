@@ -4,9 +4,8 @@
 
 The `rabbitmq-aws` plugin enables RabbitMQ to fetch sensitive configuration data (certificates, secrets, passwords) from AWS services at startup instead of storing them on disk. It resolves AWS ARNs specified in RabbitMQ configuration and injects the retrieved values directly into the application environment.
 
-**Version:** 0.2.0
 **License:** Apache-2.0
-**Compatibility:** RabbitMQ 4.2.0+
+**Compatibility:** RabbitMQ 3.13.7, and 4.2.0 or later
 
 ## Core Architecture
 
@@ -137,8 +136,13 @@ Handles `rabbitmq_auth_backend_oauth2` HTTPS CA certificates, including per-prov
 #### `aws_app_env.erl`
 Low-level application environment manipulation (update/delete operations).
 
-#### `aws_util.erl`
-Credential management utilities, primarily for resetting AWS credentials after role assumption.
+### Auth Validation Modules
+
+The `aws_auth_validate_*` modules implement the auth configuration validation endpoint. See [AUTH_VALIDATION.md](AUTH_VALIDATION.md).
+
+### AWS Client Modules
+
+The `aws_lib*` modules are the AWS API client: SigV4 signing, credential discovery and the request lifecycle. See [AGENTS-aws_lib.md](AGENTS-aws_lib.md) and [README-aws_lib.md](README-aws_lib.md).
 
 ### Node Health Modules
 

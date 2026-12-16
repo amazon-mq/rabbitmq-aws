@@ -17,7 +17,7 @@ infrastructure.
 
 # Requirements
 
-This plugin is compatible with RabbitMQ version 4.2.0 or later.
+This plugin is compatible with RabbitMQ 3.13.7, and 4.2.0 or later.
 
 # Current Capabilities
 
