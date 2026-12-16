@@ -16,8 +16,8 @@ git push -u origin "rabbitmq-aws-$VER"
 gh pr create --fill
 ```
 
-* Ensure CI runs successfully for the PR
-* Merge PR
+- Ensure CI runs successfully for the PR
+- Merge PR
 
 ```
 git checkout main
@@ -28,7 +28,7 @@ git tag --annotate --sign --local-user="$GPG_KEY_ID" --message="rabbitmq-aws $VE
 git push --tags
 ```
 
-* Ensure that Erlang/OTP 26.x and Elixir 1.16.x-otp-26 are in your `PATH`
+- Ensure that Erlang/OTP 26.x and Elixir 1.16.x-otp-26 are in your `PATH`
 
 ```
 git clone --branch v4.2.0 https://github.com/rabbitmq/rabbitmq-server.git rabbitmq-server_4.2.0
@@ -41,4 +41,4 @@ cd deps/aws
 gh release create "$VER" --verify-tag --title "rabbitmq-aws $VER" --latest --generate-notes "./plugins/aws-$VER.ez"
 ```
 
-* (Optional) Update generated release on GitHub to add GitHub milestone
+- (Optional) Update generated release on GitHub to add GitHub milestone

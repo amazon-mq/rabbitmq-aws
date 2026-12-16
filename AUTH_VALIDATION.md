@@ -287,7 +287,7 @@ when credentials are supplied.
   secret is fetched server-side under the operator's configured role.
 - The resolved password is never logged, returned in any response, or exposed
   in crash reports.
-- Reachability-only mode is completely unchanged when credentials are omitted.
+- Reachability-only mode is completely unchanged when credentials are omitted
 
 ## Metrics
 
@@ -307,7 +307,7 @@ absent from the Prometheus registry.
 
 ### Labels
 
-- **`method`** -- the `:method` path segment (`ldap`, `http`, `oauth`, `tls`).
+- **`method`** -- the `:method` path segment (`ldap`, `http`, `oauth`, `tls`)
 - **`result`** -- the fixed response category atom (`success`, `input_invalid`,
   `body_too_large`, `connection_failed`, `tls_failed`, `query_invalid`,
   `auth_failed`, `config_conflict`, `authz_unverified`, `token_expired`,
