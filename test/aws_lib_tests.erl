@@ -61,6 +61,16 @@ init_test_() ->
                 os:unsetenv("AWS_ACCESS_KEY_ID"),
                 os:unsetenv("AWS_SECRET_ACCESS_KEY")
             end},
+            {"keeps the timeout when the region is detected", fun() ->
+                {ok, State0} = aws_lib:set_timeout(5000, aws_lib:new()),
+                os:putenv("AWS_ACCESS_KEY_ID", "key"),
+                os:putenv("AWS_SECRET_ACCESS_KEY", "secret"),
+                {ok, State1} = aws_lib:refresh_credentials(State0),
+                ?assertEqual({ok, "us-west-3"}, aws_lib:get_region(State1)),
+                ?assertEqual(5000, aws_lib:get_timeout(State1)),
+                os:unsetenv("AWS_ACCESS_KEY_ID"),
+                os:unsetenv("AWS_SECRET_ACCESS_KEY")
+            end},
             {"error", fun() ->
                 State = set_test_region("us-west-3"),
                 meck:expect(aws_lib_config, credentials, fun(_) -> {error, test_result} end),
@@ -208,6 +218,38 @@ parse_volumes_response_test_() ->
             ?assertEqual([], proplists:get_value(attachment, V2))
         end}
     ].
+
+instance_volumes_test_() ->
+    {foreach,
+        fun() ->
+            meck:new(aws_lib, [passthrough]),
+            meck:new(aws_lib_config, [passthrough])
+        end,
+        fun(_) ->
+            meck:unload(aws_lib_config),
+            meck:unload(aws_lib)
+        end,
+        [
+            {"returns the state from the request", fun() ->
+                State0 = aws_lib:new("us-east-1"),
+                meck:expect(aws_lib_config, instance_id, fun(C) ->
+                    {ok, "i-1", C#aws_config{imdsv2_token = #imdsv2token{token = "t"}}}
+                end),
+                meck:expect(aws_lib, api_get_request, fun("ec2", _Path, S) ->
+                    ?assertMatch(
+                        #aws_config{imdsv2_token = #imdsv2token{token = "t"}}, S#aws_state.config
+                    ),
+                    {ok, [{"DescribeVolumesResponse", [{"volumeSet", []}]}], S#aws_state{
+                        reuse_conn = none
+                    }}
+                end),
+                {ok, [], State1} = aws_lib:instance_volumes(State0),
+                ?assertEqual(none, State1#aws_state.reuse_conn),
+                ?assertMatch(
+                    #aws_config{imdsv2_token = #imdsv2token{token = "t"}}, State1#aws_state.config
+                )
+            end}
+        ]}.
 
 timeout_test_() ->
     [
