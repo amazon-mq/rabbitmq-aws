@@ -786,10 +786,7 @@ container_credentials_base_host() ->
 validate_full_uri(URI) ->
     case aws_lib_uri:parse(URI) of
         {ok, UriMap} ->
-            Scheme = string:lowercase(
-                unicode:characters_to_list(maps:get(scheme, UriMap, ""))
-            ),
-            case Scheme of
+            case aws_lib_uri:scheme(UriMap) of
                 "https" ->
                     %% HTTPS to any host is allowed -- TLS authenticates the endpoint.
                     ok;
@@ -1025,14 +1022,12 @@ parse_container_credentials_body(Body) ->
 %%      Strips inner terms that could contain response body fragments or
 %%      credential material (P0 R6). Only the error category atom is logged.
 %% @end
-sanitize_container_error({json_decode_failed, _}) -> json_decode_failed;
 sanitize_container_error({http_error, Status, _Phrase}) -> {http_error, Status};
 sanitize_container_error({transport_error, Reason}) -> {transport_error, Reason};
 sanitize_container_error(response_body_too_large) -> response_body_too_large;
 sanitize_container_error(missing_credential_fields) -> missing_credential_fields;
 sanitize_container_error({malformed_url, _}) -> malformed_url;
-sanitize_container_error(Other) when is_atom(Other) -> Other;
-sanitize_container_error(_) -> unknown_error.
+sanitize_container_error(Other) when is_atom(Other) -> Other.
 
 -spec parse_expiration(string() | undefined) -> calendar:datetime() | undefined.
 %% @doc Parse the Expiration field if present, returning undefined when absent.

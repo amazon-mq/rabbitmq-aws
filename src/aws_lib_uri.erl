@@ -14,6 +14,7 @@
 
 -export([
     parse/1,
+    scheme/1,
     host/1,
     port/1,
     transport/1,
@@ -47,6 +48,14 @@ parse(Value) ->
         _ ->
             {error, {malformed_uri, Value}}
     end.
+
+-spec scheme(uri()) -> string().
+%% @doc The scheme in lowercase, or an empty string when the URI has none.
+%% @end
+scheme(#{scheme := Scheme}) ->
+    string:lowercase(unicode:characters_to_list(Scheme));
+scheme(_) ->
+    "".
 
 -spec host(uri()) -> string().
 %% @doc The host component as a list string.
