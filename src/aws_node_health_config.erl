@@ -69,13 +69,17 @@ stale_ticks() ->
     get_int(node_health_stale_ticks, ?DEFAULT_STALE_TICKS, ?MAX_STALE_TICKS).
 
 %% Hysteresis: a peer must be the raw suspect for this many consecutive ticks
-%% before its `suspected` flag is published (debounces transient verdict noise).
+%% before its `suspected` flag is published (debounces transient verdict noise),
+%% and this many raw cluster_wide ticks drop a published suspect.
 -spec confirm_ticks() -> pos_integer().
 confirm_ticks() ->
     get_int(node_health_confirm_ticks, ?DEFAULT_CONFIRM_TICKS, ?MAX_CONFIRM_TICKS).
 
 %% Hysteresis: a published suspect stays suspected until it is no longer the raw
-%% suspect for this many consecutive ticks (debounces transient clears).
+%% suspect for this many consecutive ticks (debounces transient clears), unless
+%% `confirm_ticks` raw cluster_wide ticks since it was last the raw suspect
+%% for `confirm_ticks` consecutive ticks, or another confirmed suspect, drop it
+%% first, or it leaves the scores.
 -spec clear_ticks() -> pos_integer().
 clear_ticks() ->
     get_int(node_health_clear_ticks, ?DEFAULT_CLEAR_TICKS, ?MAX_CLEAR_TICKS).

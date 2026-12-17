@@ -322,13 +322,17 @@ end}.
     [{datatype, integer}]}.
 
 %% @doc Hysteresis: a peer must be the raw suspect for this many consecutive
-%% ticks before its `suspected' flag is published (effective default 3). Bound
-%% enforced at runtime by aws_node_health_config:get_int/3.
+%% ticks before its `suspected' flag is published (effective default 3), and
+%% this many raw cluster_wide ticks drop a published suspect. Bound enforced at
+%% runtime by aws_node_health_config:get_int/3.
 {mapping, "aws.node_health.confirm_ticks", "aws.node_health_confirm_ticks",
     [{datatype, integer}]}.
 
 %% @doc Hysteresis: a published suspect stays suspected until it is no longer the
-%% raw suspect for this many consecutive ticks (effective default 3). Bound
-%% enforced at runtime by aws_node_health_config:get_int/3.
+%% raw suspect for this many consecutive ticks (effective default 3), unless
+%% `confirm_ticks' raw cluster_wide ticks since it was last the raw suspect
+%% for `confirm_ticks' consecutive ticks, or another confirmed suspect, drop it
+%% first, or it leaves the scores. Bound enforced at runtime by
+%% aws_node_health_config:get_int/3.
 {mapping, "aws.node_health.clear_ticks", "aws.node_health_clear_ticks",
     [{datatype, integer}]}.

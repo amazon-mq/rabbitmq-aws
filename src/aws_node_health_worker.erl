@@ -72,17 +72,20 @@
     %% node currently being armed toward confirmation, and its consecutive count
     deb_stream = none :: node() | none,
     deb_arm = 0 :: non_neg_integer(),
-    %% published suspect (or none), its held confidence, and consecutive misses
+    %% held suspect (or none), its held confidence, and its consecutive misses
     deb_confirmed = none :: node() | none,
     deb_conf = 0.0 :: float(),
     deb_miss = 0 :: non_neg_integer(),
-    %% Independent debounce for the cluster_wide (symmetric congestion) verdict,
-    %% reusing confirm_ticks/clear_ticks: whether it is currently published, the
-    %% consecutive cluster_wide count toward confirmation, and the consecutive
+    %% Debounce for the cluster_wide (symmetric congestion) verdict, reusing
+    %% confirm_ticks/clear_ticks: whether the flag is held, the consecutive
+    %% cluster_wide count toward confirmation, and the consecutive
     %% non-cluster_wide count toward clearing.
     cw_confirmed = false :: boolean(),
     cw_arm = 0 :: non_neg_integer(),
-    cw_miss = 0 :: non_neg_integer()
+    cw_miss = 0 :: non_neg_integer(),
+    %% raw cluster_wide ticks since the held suspect was last the raw suspect for
+    %% `confirm_ticks` consecutive ticks
+    deb_cw = 0 :: non_neg_integer()
 }).
 
 %%--------------------------------------------------------------------
@@ -280,10 +283,15 @@ cycle(State0) ->
 %% path (P1/P2/P3) uniformly, since it debounces the final verdict.
 %%
 %% This suspect debouncer is a node-tracking, two-phase state machine: it tracks
-%% which node is armed/confirmed, carries that node's confidence, re-arms (to 1)
-%% when the raw suspect changes node, and clears at once on a `cluster_wide`
-%% verdict. It deliberately does NOT share a helper with debounce_cluster_wide/4,
-%% which debounces a plain boolean flag: unifying them would have to parameterize
+%% which node is armed/confirmed, carries that node's confidence, and re-arms (to
+%% 1) when the raw suspect changes node. A raw `cluster_wide` tick counts as a
+%% miss for the held suspect, like a `clean` one. The held suspect is dropped
+%% after `clear_ticks` consecutive misses, after `confirm_ticks` raw
+%% `cluster_wide` ticks since it was last the raw suspect for `confirm_ticks`
+%% consecutive ticks, once another node has been the raw suspect for
+%% `confirm_ticks` consecutive ticks, or once it has left the scores. It
+%% deliberately does NOT share a helper with debounce_cluster_wide/4, which
+%% debounces a plain boolean flag: unifying them would have to parameterize
 %% away the node identity, confidence, and per-stream re-arm, adding more
 %% complexity than the shared confirm/clear threshold check removes.
 -spec debounce(aws_node_health:result(), #state{}) -> {#state{}, aws_node_health:result()}.
@@ -303,48 +311,36 @@ debounce(Raw, State) ->
         end,
     ConfirmTicks = State#state.confirm_ticks,
     ClearTicks = State#state.clear_ticks,
-    {Confirmed, Conf, Miss} =
-        case RawVerdict of
-            cluster_wide ->
-                %% An explicit symmetric verdict clears any held suspect at once.
-                %% This is safe because the scorer evaluates the dominant-node
-                %% paths (P2/P3) BEFORE the cluster-wide guard, so a raw
-                %% cluster_wide verdict is emitted only when no node dominates
-                %% this tick (see aws_node_health:analyze/3's verdict order,
-                %% pinned by the precedence tests in aws_node_health_tests). A
-                %% stale suspect must not be held under it, which would defeat
-                %% the very guard cluster_wide exists to provide. If a future
-                %% scorer change ever let cluster_wide co-occur with a dominating
-                %% node, revisit this instant clear.
-                {none, 0.0, 0};
-            _ ->
-                case State#state.deb_confirmed of
-                    none ->
-                        case RawSuspect =/= none andalso Arm >= ConfirmTicks of
-                            true -> {RawSuspect, raw_conf(Raw, RawSuspect), 0};
-                            false -> {none, 0.0, 0}
-                        end;
-                    C ->
-                        case RawSuspect =:= C of
-                            %% still the raw suspect: refresh held confidence, reset misses
-                            true ->
-                                {C, raw_conf(Raw, C), 0};
-                            false ->
-                                Miss0 = State#state.deb_miss + 1,
-                                case Miss0 >= ClearTicks of
-                                    true -> {none, 0.0, 0};
-                                    false -> {C, State#state.deb_conf, Miss0}
-                                end
-                        end
+    {CwOn, CwArm, CwMiss} = debounce_cluster_wide(RawVerdict, State, ConfirmTicks, ClearTicks),
+    Armed = RawSuspect =/= none andalso Arm >= ConfirmTicks,
+    Candidate =
+        case Armed of
+            true -> {RawSuspect, raw_conf(Raw, RawSuspect), 0, 0};
+            false -> {none, 0.0, 0, 0}
+        end,
+    {Confirmed, Conf, Miss, DebCw} =
+        case State#state.deb_confirmed of
+            none ->
+                Candidate;
+            C when C =:= RawSuspect, Arm >= ConfirmTicks ->
+                {C, raw_conf(Raw, C), 0, 0};
+            C when C =:= RawSuspect ->
+                {C, raw_conf(Raw, C), 0, State#state.deb_cw};
+            C ->
+                Miss0 = State#state.deb_miss + 1,
+                DebCw0 =
+                    case RawVerdict of
+                        cluster_wide -> State#state.deb_cw + 1;
+                        _ -> State#state.deb_cw
+                    end,
+                Drop =
+                    Miss0 >= ClearTicks orelse DebCw0 >= ConfirmTicks orelse Armed orelse
+                        not maps:is_key(C, maps:get(scores, Raw)),
+                case Drop of
+                    true -> Candidate;
+                    false -> {C, State#state.deb_conf, Miss0, DebCw0}
                 end
         end,
-    %% Independent debounce for the cluster_wide (symmetric congestion) verdict,
-    %% reusing the same confirm/clear thresholds: it is asserted only after the
-    %% raw verdict has been cluster_wide for confirm_ticks consecutive ticks, and
-    %% de-asserted only after clear_ticks consecutive non-cluster_wide ticks. This
-    %% keeps the congestion signal from flapping on a single noisy tick, exactly
-    %% as the suspect flag is debounced.
-    {CwOn, CwArm, CwMiss} = debounce_cluster_wide(RawVerdict, State, ConfirmTicks, ClearTicks),
     State1 = State#state{
         deb_stream = Stream,
         deb_arm = Arm,
@@ -353,7 +349,8 @@ debounce(Raw, State) ->
         deb_miss = Miss,
         cw_confirmed = CwOn,
         cw_arm = CwArm,
-        cw_miss = CwMiss
+        cw_miss = CwMiss,
+        deb_cw = DebCw
     },
     {State1, resolve_published(Confirmed, Conf, CwOn, maps:get(scores, Raw))}.
 
@@ -397,34 +394,24 @@ raw_conf(Raw, N) ->
     end.
 
 %% Resolve the published result from the debounced signals, so the verdict is
-%% decided in exactly one place. A confirmed single-node suspect takes
-%% precedence over cluster_wide (a dominant fault is the more actionable signal,
-%% and the scorer already evaluates the dominant-node paths before the symmetric
-%% guard), but only when it still has a score to attribute. A suspect that has
-%% dropped out of the raw scores (its row went stale, e.g. it crashed or fully
-%% partitioned) cannot be given a consistent suspected=1 sample, so it falls
-%% back to the other held signal -- cluster_wide when that is confirmed, else
-%% clean -- rather than masking a real, confirmed congestion as clean. Only the
-%% confirmed node ever reads suspected=1 (with the held confidence); every other
-%% node reads 0, and raw `inbound` scores are preserved. verdict and scores
-%% therefore never contradict.
+%% decided in exactly one place. A held single-node suspect takes precedence
+%% over cluster_wide, because a dominant fault is the more actionable signal and
+%% debounce/2 drops the suspect once raw cluster_wide has persisted. debounce/2
+%% also drops a suspect that has left the scores, so a held suspect always has a
+%% score. Only the confirmed node reads suspected=1 (with the held confidence);
+%% every other node reads 0, and raw `inbound` scores are preserved.
 -spec resolve_published(node() | none, float(), boolean(), map()) -> aws_node_health:result().
 resolve_published(none, _Conf, CwOn, Scores) ->
     #{verdict => non_suspect_verdict(CwOn), scores => zero_suspect(Scores)};
-resolve_published(Confirmed, Conf, CwOn, Scores) ->
-    case maps:is_key(Confirmed, Scores) of
-        true ->
-            Scored = maps:map(
-                fun
-                    (N, S) when N =:= Confirmed -> S#{suspected => 1, confidence => Conf};
-                    (_N, S) -> S#{suspected => 0, confidence => 0.0}
-                end,
-                Scores
-            ),
-            #{verdict => {suspect, Confirmed}, scores => Scored};
-        false ->
-            #{verdict => non_suspect_verdict(CwOn), scores => zero_suspect(Scores)}
-    end.
+resolve_published(Confirmed, Conf, _CwOn, Scores) ->
+    Scored = maps:map(
+        fun
+            (N, S) when N =:= Confirmed -> S#{suspected => 1, confidence => Conf};
+            (_N, S) -> S#{suspected => 0, confidence => 0.0}
+        end,
+        Scores
+    ),
+    #{verdict => {suspect, Confirmed}, scores => Scored}.
 
 %% The verdict when no single-node suspect is published: the held cluster_wide
 %% signal if it is confirmed, otherwise clean.
