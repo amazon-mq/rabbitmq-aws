@@ -41,10 +41,8 @@
 
 -spec register() -> ok.
 register() ->
-    %% Idempotent: register/0 runs as a side effect of aws_sup:init/1, which can
-    %% run again if the supervisor is restarted (e.g. the worker crash-loops past
-    %% the supervisor intensity). Registering the same collector twice would emit
-    %% duplicate metric families, so only register when not already present.
+    %% Idempotent: the registry keeps one entry per collector, so the check only
+    %% stops the info line being logged again when register/0 runs twice.
     case lists:member(?MODULE, prometheus_registry:collectors(default)) of
         true ->
             ok;
@@ -139,14 +137,12 @@ read_samples() ->
             unavailable
     end.
 
-%% The scores map covers every node in the matrix, including this node itself
-%% (it appears as a peer in the other nodes' rows). Exclude Self so the suspected
-%% and confidence gauges share the same `peer` domain as probability (which comes
-%% from aten's own view and never includes self), and so a node never reports
-%% itself as a suspected-down peer on its own /metrics.
 probability_samples(OwnView) ->
     [{[{peer, Peer}], Prob} || Peer := Prob <- OwnView].
 
+%% The scores map covers every node in the matrix, including this node itself
+%% (it appears as a peer in the other nodes' rows). Exclude Self so a node never
+%% reports itself as a suspected-down peer on its own /metrics.
 suspected_samples(Self, Scores) ->
     [{[{peer, Peer}], maps:get(suspected, Score)} || Peer := Score <- Scores, Peer =/= Self].
 

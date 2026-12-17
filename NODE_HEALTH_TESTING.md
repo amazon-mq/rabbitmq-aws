@@ -151,4 +151,4 @@ A continuous 50% egress-loss fault on a three-node cluster, observed with the dr
 - P3 never fired for this egress-only fault: the degraded node still saw its peers normally, so its own-outbound minimum stayed near zero
 - No healthy node was attributed at any point, and the verdict returned to `clean` after the fault was removed and the window flushed
 
-The onset-via-P1 and sustained-via-P2 behaviours are pinned as regression guards in `test/aws_node_health_tests.erl` (`continuous_loss_onset_is_attributed_via_p1_test` and `sustained_egress_fault_is_held_via_p2_without_flaps_test`).
+The onset-via-P1 and sustained-via-P2 behaviours are pinned as regression guards in `test/aws_node_health_tests.erl` (`continuous_loss_onset_is_attributed_via_p1_test/0` and `sustained_egress_fault_is_held_via_p2_without_flaps_test/0`).
