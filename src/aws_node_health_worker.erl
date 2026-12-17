@@ -82,7 +82,10 @@
     %% non-cluster_wide count toward clearing.
     cw_confirmed = false :: boolean(),
     cw_arm = 0 :: non_neg_integer(),
-    cw_miss = 0 :: non_neg_integer()
+    cw_miss = 0 :: non_neg_integer(),
+    %% peers that this node's row is being sent to from a separate process with a
+    %% blocking send
+    blocked = [] :: [node()]
 }).
 
 %%--------------------------------------------------------------------
@@ -133,9 +136,9 @@ default_config() ->
         %% catch -- would block the sample/gossip cycle for up to 10s per tick.
         %% That throttles the decision window ~10x, so the elevated signal
         %% never fills enough of the window to cross the firing thresholds and
-        %% the culprit is never attributed. Gossiping a row to a down or
-        %% unreachable member is a harmless no-op (the cast is dropped), so
-        %% filtering by "running" buys nothing and costs correctness.
+        %% the culprit is never attributed. Gossip neither opens a connection nor
+        %% waits on a full buffer, so filtering by "running" buys nothing and
+        %% costs correctness.
         peers_fun => fun() -> rabbit_nodes:list_members() -- [node()] end,
         %% samples this node's per-peer down-probability view
         sample_fun => fun sample_failure_probabilities/0
@@ -236,6 +239,8 @@ handle_info(tick, State0) ->
     State = cycle(State0),
     schedule_tick(State#state.interval_ms),
     {noreply, State};
+handle_info({gossip_unblocked, Peer}, State) ->
+    {noreply, State#state{blocked = lists:delete(Peer, State#state.blocked)}};
 handle_info(_Info, State) ->
     {noreply, State}.
 
@@ -251,7 +256,7 @@ cycle(State0) ->
     SampleFun = State0#state.sample_fun,
     OwnRow = SampleFun(),
     Rows0 = record_row(State0#state.rows, State0#state.self_node, OwnRow, Tick),
-    gossip(State0#state.peers_fun, State0#state.self_node, OwnRow),
+    Blocked = gossip(State0#state.peers_fun, State0#state.self_node, OwnRow, State0#state.blocked),
     StaleTicks = State0#state.stale_ticks,
     %% Prune stale rows once, then derive this tick's snapshot (observer -> view)
     %% from the pruned map, so the staleness predicate runs a single pass. The
@@ -266,6 +271,7 @@ cycle(State0) ->
     State1#state{
         rows = Rows,
         own_row = OwnRow,
+        blocked = Blocked,
         window = Window,
         tick = Tick,
         latest = Published
@@ -436,7 +442,7 @@ non_suspect_verdict(false) -> clean.
 zero_suspect(Scores) ->
     maps:map(fun(_N, S) -> S#{suspected => 0, confidence => 0.0} end, Scores).
 
-gossip(PeersFun, Self, Row) ->
+gossip(PeersFun, Self, Row, Blocked0) ->
     %% PeersFun typically reads the cluster metadata store
     %% (rabbit_nodes:list_members). During metadata-store instability -- the
     %% exact condition this detector targets -- that read can raise; a
@@ -455,14 +461,31 @@ gossip(PeersFun, Self, Row) ->
                 ),
                 []
         end,
-    lists:foreach(
-        fun(Peer) ->
-            gen_server:cast({?MODULE, Peer}, {peer_row, Self, Row})
+    %% As in `aten_emitter`, a send refused with `nosuspend` because the
+    %% distribution buffer to the peer is full is retried from a separate process
+    %% with a blocking send, so the worker never suspends and the row still
+    %% arrives once the buffer drains. The peer is skipped until that send returns.
+    Msg = {'$gen_cast', {peer_row, Self, Row}},
+    Worker = self(),
+    lists:foldl(
+        fun(Peer, Blocked) ->
+            Dest = {?MODULE, Peer},
+            case erlang:send(Dest, Msg, [noconnect, nosuspend]) of
+                nosuspend ->
+                    _ = spawn_link(fun() ->
+                        _ = erlang:send(Dest, Msg, [noconnect]),
+                        Worker ! {gossip_unblocked, Peer}
+                    end),
+                    [Peer | Blocked];
+                _ ->
+                    Blocked
+            end
         end,
+        Blocked0,
         %% Exclude Self defensively: gossip and sampling use the configured
         %% self_node, so never cast our own row back to ourselves even if the
         %% peer list (which excludes node()) disagrees with self_node.
-        [Peer || Peer <- Peers, Peer =/= Self]
+        [Peer || Peer <- Peers, Peer =/= Self, not lists:member(Peer, Blocked0)]
     ).
 
 schedule_tick(IntervalMs) ->
