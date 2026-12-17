@@ -7,11 +7,26 @@
 
 -include("aws.hrl").
 
--export([process_arns/0]).
+-export([process_arns/0, configured_assume_role_arn/0]).
 
 -ifdef(TEST).
 -compile(export_all).
 -endif.
+
+%% The boot-time assume role (aws.arns.assume_role_arn), or `none' when unset.
+-spec configured_assume_role_arn() -> string() | none.
+configured_assume_role_arn() ->
+    case application:get_env(aws, arn_config) of
+        {ok, ArnConfig} when is_list(ArnConfig) ->
+            case proplists:get_value(assume_role_arn, ArnConfig) of
+                undefined -> none;
+                Arn when is_list(Arn) -> Arn;
+                Arn when is_binary(Arn) -> binary_to_list(Arn);
+                _ -> none
+            end;
+        _ ->
+            none
+    end.
 
 -spec process_arns() -> ok.
 %% @doc Fetch certificate files, secrets from Amazon S3 and Secret Manager and update application configuration to use them
@@ -29,9 +44,11 @@ process_arns() ->
                 ?AWS_LOG_ERROR("~tp", [Error])
         end
     catch
+        %% The reason and the stacktrace arguments can hold resolved ARN data.
         Class:Reason:Stacktrace ->
-            ?AWS_LOG_ERROR("~tp", [{Class, Reason}]),
-            ?AWS_LOG_ERROR("~tp", [Stacktrace])
+            ?AWS_LOG_ERROR("~tp:~tp~n~tp", [
+                Class, aws_log:reason_tag(Reason), aws_log:stack_without_args(Stacktrace)
+            ])
     end.
 
 maybe_assume_role({arn_config, ArnConfig, State}) when is_list(ArnConfig) ->

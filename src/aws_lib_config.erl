@@ -1,3 +1,8 @@
+%% Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+%% SPDX-License-Identifier: Apache-2.0
+%% vim:ft=erlang:
+%% -*- mode: erlang; -*-
+
 %% ====================================================================
 %% @author Gavin M. Roy <gavinmroy@gmail.com>
 %% @copyright 2016, Gavin M. Roy
@@ -31,7 +36,7 @@
 -endif.
 
 -include("aws_lib.hrl").
--include_lib("kernel/include/logger.hrl").
+-include("aws.hrl").
 
 -spec credentials(aws_config()) ->
     {ok, aws_credentials(), aws_config()} | error().
@@ -381,13 +386,11 @@ ini_parse_line(Section, _, Line) ->
 
 -spec ini_parse_line_parts(
     Section :: list(),
-    Parts :: list()
+    Parts :: [string(), ...]
 ) ->
     {ok, list()} | {new_parent, atom()}.
 %% @doc Parse the AWS configuration INI file, returning a proplist
 %% @end
-ini_parse_line_parts(Section, []) ->
-    {ok, Section};
 ini_parse_line_parts(Section, [RawKey, Value]) ->
     Key = ini_format_key(RawKey),
     {ok, lists:keystore(Key, 1, Section, {Key, maybe_convert_number(Value)})};
@@ -406,14 +409,32 @@ ini_parse_line_parts(_, [RawKey]) ->
 ini_parse_lines([], _, _, Settings) ->
     Settings;
 ini_parse_lines([H | T], SectionName, Parent, Settings) ->
-    {ok, NewSectionName} = ini_parse_section_name(SectionName, H),
-    {ok, NewParent, NewSettings} = ini_parse_section(
-        H,
-        NewSectionName,
-        Parent,
-        Settings
-    ),
-    ini_parse_lines(T, NewSectionName, NewParent, NewSettings).
+    case ini_line_type(string:trim(unicode:characters_to_list(H))) of
+        comment ->
+            ini_parse_lines(T, SectionName, Parent, Settings);
+        {section, NewSectionName} ->
+            Section = proplists:get_value(NewSectionName, Settings, []),
+            NewSettings = lists:keystore(
+                NewSectionName, 1, Settings, {NewSectionName, Section}
+            ),
+            ini_parse_lines(T, NewSectionName, none, NewSettings);
+        setting ->
+            {ok, NewParent, NewSettings} = ini_parse_section(H, SectionName, Parent, Settings),
+            ini_parse_lines(T, SectionName, NewParent, NewSettings)
+    end.
+
+-spec ini_line_type(Line :: string()) -> comment | {section, string()} | setting.
+%% @doc Classify a trimmed line: a comment, a section header, or anything else.
+%% @end
+ini_line_type([C | _]) when C =:= $#; C =:= $; ->
+    comment;
+ini_line_type("[" ++ Rest) when Rest =/= "" ->
+    case lists:last(Rest) of
+        $] -> {section, string:trim(lists:droplast(Rest))};
+        _ -> setting
+    end;
+ini_line_type(_) ->
+    setting.
 
 -spec ini_parse_section(
     Line :: binary(),
@@ -436,21 +457,6 @@ ini_parse_section(Line, SectionName, Parent, Settings) ->
             {SectionName, NewSection}
         )}.
 
--spec ini_parse_section_name(
-    CurrentSection :: string() | atom(),
-    Line :: binary()
-) ->
-    {ok, SectionName :: string()}.
-%% @doc Attempts to parse a section name from the current line, returning either
-%%      the new parsed section name, or the current section name.
-%% @end
-ini_parse_section_name(CurrentSection, Line) ->
-    Value = binary_to_list(Line),
-    case re:run(Value, "\\[([\\w\\s+\\-_]+)\\]", [{capture, all, list}]) of
-        {match, [_, SectionName]} -> {ok, SectionName};
-        nomatch -> {ok, CurrentSection}
-    end.
-
 -spec ini_split_line(binary()) -> list().
 %% @doc Split a key value pair on the first ``=`` only, returning ``[Key]`` for a
 %%      section/parent line or ``[Key, Value]`` for a key/value line. Splitting on
@@ -460,7 +466,7 @@ ini_parse_section_name(CurrentSection, Line) ->
 %%      ini_parse_line_parts/2.
 %% @end
 ini_split_line(Line) ->
-    Stripped = string:strip(binary_to_list(Line)),
+    Stripped = string:strip(unicode:characters_to_list(Line)),
     case string:str(Stripped, "=") of
         0 ->
             [Stripped];
@@ -576,6 +582,8 @@ lookup_credentials(_, AccessKey, SecretKey, SessionToken, Config) ->
 %%      profile, look up the values in the shared credentials file
 %% @end
 lookup_credentials_from_config(Profile, {error, _}, _, _, Config) ->
+    lookup_credentials_from_file(Profile, credentials_file_data(), Config);
+lookup_credentials_from_config(Profile, _, {error, _}, _, Config) ->
     lookup_credentials_from_file(Profile, credentials_file_data(), Config);
 lookup_credentials_from_config(_, AccessKey, SecretKey, SessionToken, Config) ->
     Creds =
@@ -847,17 +855,19 @@ parse_az_response({ok, {{_, _, _}, _, _}}) ->
 parse_body_response({ok, {{_, 200, _}, _, Body}}) when is_binary(Body) ->
     {ok, binary_to_list(Body)};
 parse_body_response({ok, {{_, 401, _}, _, _}}) ->
-    ?LOG_ERROR(
+    ?AWS_LOG_ERROR(
         get_instruction_on_instance_metadata_error(
             "Unauthorized instance metadata service request."
-        )
+        ),
+        []
     ),
     {error, undefined};
 parse_body_response({ok, {{_, 403, _}, _, _}}) ->
-    ?LOG_ERROR(
+    ?AWS_LOG_ERROR(
         get_instruction_on_instance_metadata_error(
             "The request is not allowed or the instance metadata service is turned off."
-        )
+        ),
+        []
     ),
     {error, undefined};
 parse_body_response(_) ->
@@ -883,7 +893,7 @@ parse_credentials_response({ok, {{_, 200, _}, _, Body}}) ->
 %% @doc Wrap httpc:get/4 to simplify Instance Metadata service v2 requests
 %% @end
 perform_http_get_instance_metadata(URL, Config) ->
-    ?LOG_DEBUG("Querying instance metadata service: ~tp", [URL]),
+    ?AWS_LOG_DEBUG("Querying instance metadata service: ~tp", [URL]),
     % Parse metadata service URL
     case aws_lib_uri:parse(URL) of
         {ok, Uri} ->
@@ -919,12 +929,17 @@ get_instruction_on_instance_metadata_error(ErrorMessage) ->
 parse_iso8601_timestamp(Timestamp) when is_binary(Timestamp) ->
     parse_iso8601_timestamp(binary_to_list(Timestamp));
 parse_iso8601_timestamp(Timestamp) ->
-    [Date, Time] = string:tokens(Timestamp, "T"),
-    [Year, Month, Day] = string:tokens(Date, "-"),
-    [Hour, Minute, Second] = string:tokens(Time, ":"),
-    {{list_to_integer(Year), list_to_integer(Month), list_to_integer(Day)}, {
-        list_to_integer(Hour), list_to_integer(Minute), list_to_integer(string:left(Second, 2))
-    }}.
+    Seconds = calendar:rfc3339_to_system_time(to_rfc3339(Timestamp), [{unit, second}]),
+    calendar:system_time_to_universal_time(Seconds, second).
+
+%% RFC 3339 requires a zone designator with a colon in the offset. Accept the
+%% ISO 8601 basic offset (`+0530'), and read a timestamp without a zone as UTC.
+to_rfc3339(Timestamp) ->
+    WithColon = re:replace(Timestamp, "([+-][0-9]{2})([0-9]{2})$", "\\1:\\2", [{return, list}]),
+    case re:run(WithColon, "([Zz]|[+-][0-9]{2}:[0-9]{2})$") of
+        {match, _} -> WithColon;
+        nomatch -> WithColon ++ "Z"
+    end.
 
 -spec profile() -> string().
 %% @doc Return the value of the AWS_DEFAULT_PROFILE environment variable or the
@@ -940,12 +955,17 @@ profile(false) -> ?DEFAULT_PROFILE;
 profile(Value) -> Value.
 
 -spec read_file(string()) -> {'ok', [binary()]} | {error, Reason :: atom()}.
-%% @doc Read the specified file, returning the contents as a list of strings.
+%% @doc Read the specified UTF-8 file, returning the contents as a list of lines.
 %% @end
 read_file(Path) ->
     case file:read_file(Path) of
         {ok, Binary} ->
-            {ok, re:split(Binary, <<"\r\n|\n">>, [{return, binary}])};
+            case unicode:characters_to_list(Binary) of
+                Chars when is_list(Chars) ->
+                    {ok, re:split(Binary, <<"\r\n|\n">>, [{return, binary}])};
+                _ ->
+                    {error, invalid_utf8}
+            end;
         {error, _} = Error ->
             Error
     end.
@@ -960,7 +980,7 @@ region_from_availability_zone(Value) ->
 %% @end
 load_imdsv2_token() ->
     TokenUrl = imdsv2_token_url(),
-    ?LOG_INFO("Attempting to obtain EC2 IMDSv2 token from ~tp ...", [TokenUrl]),
+    ?AWS_LOG_INFO("Attempting to obtain EC2 IMDSv2 token from ~tp ...", [TokenUrl]),
     % Parse metadata service URL
     case aws_lib_uri:parse(TokenUrl) of
         {ok, Uri} ->
@@ -968,7 +988,7 @@ load_imdsv2_token() ->
         {error, Reason} ->
             %% A malformed token URL is a fallback like any other IMDSv2 failure:
             %% log and return undefined so credential loading uses IMDSv1.
-            ?LOG_WARNING(
+            ?AWS_LOG_WARNING(
                 get_instruction_on_instance_metadata_error(
                     "Failed to parse EC2 IMDSv2 token URL: ~tp. "
                     "Falling back to EC2 IMDSv1 for now. It is recommended to use EC2 IMDSv2."
@@ -987,15 +1007,16 @@ load_imdsv2_token(Uri) ->
     Opts = maps:put(timeout, ?DEFAULT_IMDS_TIMEOUT, metadata_open_opts()),
     case aws_lib_httpc:request(Host, Port, put, Path, Headers, <<>>, Opts) of
         {ok, {{_, 200, _}, _RespHeaders, Body}} ->
-            ?LOG_DEBUG("Successfully obtained EC2 IMDSv2 token."),
+            ?AWS_LOG_DEBUG("Successfully obtained EC2 IMDSv2 token.", []),
             binary_to_list(Body);
         {ok, {{_, 400, _}, _RespHeaders, _Body}} ->
-            ?LOG_WARNING(
-                "Failed to obtain EC2 IMDSv2 token: Missing or Invalid Parameters – The PUT request is not valid."
+            ?AWS_LOG_WARNING(
+                "Failed to obtain EC2 IMDSv2 token: Missing or Invalid Parameters – The PUT request is not valid.",
+                []
             ),
             undefined;
         Other ->
-            ?LOG_WARNING(
+            ?AWS_LOG_WARNING(
                 get_instruction_on_instance_metadata_error(
                     "Failed to obtain EC2 IMDSv2 token: ~tp. "
                     "Falling back to EC2 IMDSv1 for now. It is recommended to use EC2 IMDSv2."
@@ -1014,7 +1035,7 @@ instance_metadata_request_headers(Config) ->
             {ok, [], Config};
         %% undefined or {ok, true}
         _ ->
-            ?LOG_DEBUG("EC2 Instance Metadata Service v2 (IMDSv2) is preferred."),
+            ?AWS_LOG_DEBUG("EC2 Instance Metadata Service v2 (IMDSv2) is preferred.", []),
             maybe_imdsv2_token_headers(Config)
     end.
 

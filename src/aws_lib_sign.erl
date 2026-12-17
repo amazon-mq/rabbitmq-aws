@@ -1,3 +1,8 @@
+%% Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+%% SPDX-License-Identifier: Apache-2.0
+%% vim:ft=erlang:
+%% -*- mode: erlang; -*-
+
 %% ====================================================================
 %% @author Gavin M. Roy <gavinmroy@gmail.com>
 %% @copyright 2016, Gavin M. Roy
@@ -8,7 +13,7 @@
 -module(aws_lib_sign).
 
 %% API
--export([headers/1, headers/2, request_hash/5]).
+-export([headers/1, headers/2, request_hash/5, uri_encode/1]).
 
 %% Export all for unit tests
 -ifdef(TEST).
@@ -209,10 +214,34 @@ local_time({{Y, M, D}, {HH, MM, SS}}) ->
     lists:flatten(io_lib:format(?ISOFORMAT_BASIC, [Y, M, D, HH, MM, SS])).
 
 -spec query_string(QueryArgs :: list()) -> string().
-%% @doc Return the sorted query string for the specified arguments.
+%% @doc Return the SigV4 canonical query string for the specified arguments:
+%% each key and value RFC 3986 encoded, a valueless key as `key=', sorted by
+%% key and then by value.
 %% @end
-query_string(undefined) -> "";
-query_string(QueryArgs) -> aws_lib_uri:compose_query(lists:keysort(1, QueryArgs)).
+query_string(undefined) ->
+    "";
+query_string(QueryArgs) ->
+    Encoded = lists:sort([{uri_encode(K), uri_encode(V)} || {K, V} <- QueryArgs]),
+    string:join([K ++ "=" ++ V || {K, V} <- Encoded], "&").
+
+-spec uri_encode(string() | true) -> string().
+uri_encode(true) ->
+    "";
+uri_encode(Value) ->
+    lists:append([uri_encode_byte(B) || <<B>> <= unicode:characters_to_binary(Value)]).
+
+uri_encode_byte(B) when
+    (B >= $A andalso B =< $Z);
+    (B >= $a andalso B =< $z);
+    (B >= $0 andalso B =< $9);
+    B =:= $-;
+    B =:= $.;
+    B =:= $_;
+    B =:= $~
+->
+    [B];
+uri_encode_byte(B) ->
+    lists:flatten(io_lib:format("%~2.16.0B", [B])).
 
 -spec request_hash(
     Method :: method(),

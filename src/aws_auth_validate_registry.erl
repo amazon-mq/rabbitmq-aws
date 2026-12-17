@@ -41,11 +41,17 @@ lookup_backend(<<"tls">>) ->
 lookup_backend(_) ->
     {error, unknown_method}.
 
+%% The operator override can only ever narrow BaseFields: every entry is kept
+%% only if it is already in the backend's own allowed_fields/0, so an unknown or
+%% widening entry is silently dropped by the intersection. The app env holds a
+%% [{Method, Fields}] list keyed by an atom, read the same way as
+%% auth_validation_enabled_methods below; the schema translation is the only
+%% supported way to populate it (aws.auth_validation.allowed_fields.$method).
 -spec effective_allowed_fields(module(), binary()) -> [binary()].
 effective_allowed_fields(Module, Method) ->
     BaseFields = Module:allowed_fields(),
-    case application:get_env(aws, {auth_validation_allowed_fields_override, Method}) of
-        {ok, Override} when is_list(Override) ->
+    case lists:keyfind(Method, 1, aws_auth_validate_config:allowed_fields_overrides()) of
+        {_, Override} when is_list(Override) ->
             [F || F <- Override, lists:member(F, BaseFields)];
         _ ->
             BaseFields
@@ -74,12 +80,7 @@ effective_allowed_fields(Module, Method) ->
 -spec is_method_enabled(binary()) -> boolean().
 is_method_enabled(Method) ->
     Default = not lists:member(Method, ?OPT_IN_METHODS),
-    case application:get_env(aws, auth_validation_enabled_methods) of
-        {ok, Methods} when is_list(Methods) ->
-            case lists:keyfind(Method, 1, Methods) of
-                {_, Bool} when is_boolean(Bool) -> Bool;
-                false -> Default
-            end;
-        _ ->
-            Default
+    case lists:keyfind(Method, 1, aws_auth_validate_config:enabled_methods()) of
+        {_, Bool} when is_boolean(Bool) -> Bool;
+        false -> Default
     end.

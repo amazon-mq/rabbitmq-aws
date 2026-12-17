@@ -4,9 +4,8 @@
 
 The `rabbitmq-aws` plugin enables RabbitMQ to fetch sensitive configuration data (certificates, secrets, passwords) from AWS services at startup instead of storing them on disk. It resolves AWS ARNs specified in RabbitMQ configuration and injects the retrieved values directly into the application environment.
 
-**Version:** 0.2.0
 **License:** Apache-2.0
-**Compatibility:** RabbitMQ 4.2.0+
+**Compatibility:** RabbitMQ 3.13.7, and 4.2.0 or later
 
 ## Core Architecture
 
@@ -14,7 +13,10 @@ The `rabbitmq-aws` plugin enables RabbitMQ to fetch sensitive configuration data
 
 ```
 aws_app (OTP Application)
-  └── aws_sup (Supervisor - currently empty)
+  └── aws_sup (Supervisor; children are per-feature and toggle-gated)
+        ├── aws_auth_validate_semaphore   (when aws.auth_validation.enabled)
+        └── aws_node_health_sup           (when aws.node_health.enabled)
+              └── aws_node_health_worker
   └── aws_arn_config (Boot Step Handler)
 ```
 
@@ -37,21 +39,21 @@ The plugin uses RabbitMQ's boot step mechanism to execute before networking star
 **Key Functions:**
 - `process_arns/0` - Entry point called during boot step
 - `maybe_assume_role/1` - Handles optional IAM role assumption
-- `run_arn_handlers/1` - Iterates through configured ARNs and resolves them
+- `run_arn_handlers/2` - Iterates through configured ARNs and resolves them
 
 **Flow:**
 1. Check for `aws.arn_config` in application environment
 2. Optionally assume IAM role if `assume_role_arn` is configured
 3. Resolve each ARN using appropriate AWS service
 4. Invoke handler modules to update application configuration
-5. Reset credentials if role was assumed
+5. Close the reused connection and discard the `aws_lib` state, including any assumed-role credentials
 
 #### `aws_arn_util.erl`
 **Purpose:** ARN parsing and resolution routing
 
 **Key Functions:**
 - `parse_arn/1` - Parses ARN string into structured map
-- `resolve_arn/1` - Routes to appropriate AWS service based on ARN
+- `resolve_arn/2` - Routes to appropriate AWS service based on ARN
 
 **Supported ARN Formats:**
 - `arn:aws:s3:::bucket/key` - S3 objects
@@ -134,10 +136,32 @@ Handles `rabbitmq_auth_backend_oauth2` HTTPS CA certificates, including per-prov
 #### `aws_app_env.erl`
 Low-level application environment manipulation (update/delete operations).
 
-#### `aws_util.erl`
-Credential management utilities, primarily for resetting AWS credentials after role assumption.
+### Auth Validation Modules
 
+The `aws_auth_validate_*` modules implement the auth configuration validation endpoint. See [AUTH_VALIDATION.md](AUTH_VALIDATION.md).
 
+### AWS Client Modules
+
+The `aws_lib*` modules are the AWS API client: SigV4 signing, credential discovery and the request lifecycle. See [AGENTS-aws_lib.md](AGENTS-aws_lib.md) and [README-aws_lib.md](README-aws_lib.md).
+
+### Node Health Modules
+
+Attribute a partially-degraded cluster node from the node failure detector's per-peer reachability estimates. Off by default; see [NODE_HEALTH.md](NODE_HEALTH.md) for the feature reference.
+
+#### `aws_node_health.erl`
+**Purpose:** Pure scorer. Given a window of observer-by-peer probability snapshots, returns a verdict (`clean` | `{suspect, Node}` | `cluster_wide`) plus per-node `inbound`/`confidence`/`suspected` scores. Three-path decision, evaluated P2 then P3 then the cluster-wide guard then P1: a sustained-extreme path (P2, for continuous faults that pin the probability high), a bidirectional path (P3, for a masked fault under cluster-wide congestion - the candidate's own outbound row must show every peer degraded and dominate the other nodes' by a margin, and every other node must have a usable (present and non-empty) own gossip row), and a flap-rate path (P1, for oscillating/intermittent faults - candidate is the node with the most extreme-crossing flaps, others must be pristine on both median and flap count). Attribution runs only with three or more observed nodes; below that, returns `clean`. No side effects; tested against captured probability fixtures and example-based cases, plus property-based invariants (`prop_aws_node_health_SUITE`: never crashes, verdict and scores never contradict, a symmetric matrix is never attributed, below three nodes is clean).
+
+#### `aws_node_health_worker.erl`
+**Purpose:** `gen_server` that each tick samples the local per-peer probabilities (`aten_sink:get_failure_probabilities/0`), gossips its row to the other cluster members, evicts stale rows from both the per-tick snapshot and its persistent state (so node names that never return, e.g. after an ASG instance replacement, do not accumulate), maintains the rolling window, and recomputes the verdict via `aws_node_health`. Applies hysteresis (debounce) so the published `suspected` flag flips only after a suspect has held for `confirm_ticks` consecutive cycles and clears after `clear_ticks` cycles; the `cluster_wide` verdict is debounced independently with the same thresholds (a confirmed single-node suspect takes precedence), holding the debounced result for the collector to read at scrape time. The cycle path is defensive against the degraded-cluster conditions it observes: the sampling call is bounded in a monitored short-lived process, the peer-list read is wrapped so a metadata-store exception cannot crash the cycle, and gossiped rows whose keys are not node names or whose values are not probabilities in [0,1] are rejected before they reach the scorer. Sampler, peer list, and local node are injectable for testing.
+
+#### `aws_node_health_sup.erl`
+**Purpose:** Dedicated sub-supervisor for the node-health worker (`one_for_one`, intensity 5 / period 10). Isolating the worker under its own supervisor means a crash-looping worker consumes only its own restart budget and cannot cascade a top-level restart that would also take down the unrelated auth-validation worker.
+
+#### `aws_node_health_metrics.erl`
+**Purpose:** `prometheus_collector` that reads the worker at scrape time and emits the `rabbitmq_aws_node_health_peer_down_probability`, `rabbitmq_aws_node_health_peer_down_suspected`, and `rabbitmq_aws_node_health_peer_down_confidence` per-peer gauges plus the unlabelled cluster-level `rabbitmq_aws_node_health_cluster_congested` gauge (1 when the debounced verdict is `cluster_wide`). Crash-safe: a missing or busy worker yields no metrics rather than failing the scrape.
+
+#### `aws_node_health_config.erl`
+**Purpose:** Single home for the feature's application-environment reads (the enable toggle and the numeric knobs), their defaults and bounds, and the assembled worker settings.
 
 ## Configuration Schema
 
@@ -184,6 +208,14 @@ The plugin uses Cuttlefish schema (`priv/schema/aws.schema`) to translate `rabbi
 
 **STS Custom Headers:**
 - `aws.sts.custom_headers.$header` - Custom headers for STS calls
+
+**Node Health Detection:**
+- `aws.node_health.enabled` - Main toggle (default: false)
+- `aws.node_health.interval_ms` - Sampling/recompute period (default: 1000)
+- `aws.node_health.window` - Rolling decision window size (default: 30)
+- `aws.node_health.stale_ticks` - Evict a peer row not refreshed within this many ticks (default: 5)
+- `aws.node_health.confirm_ticks` - Hysteresis: consecutive cycles a node must be the raw suspect before `suspected` is published (default: 3)
+- `aws.node_health.clear_ticks` - Hysteresis: consecutive cycles without being the raw suspect before a published suspect clears (default: 3)
 
 ### Schema Translation Logic
 
@@ -283,6 +315,8 @@ application:set_env()
 - `rabbitmq_aws` - AWS API client library
 - `rabbit` - RabbitMQ core
 - `rabbitmq_management` - Management plugin (for HTTP API)
+- `rabbitmq_prometheus` - Prometheus endpoint (exposes the node-health gauges)
+- `aten` - Ra's accrual failure detector; the node-health worker reads its per-peer probabilities (keep the `dep_aten` pin in sync with `rabbitmq/ra`)
 
 ### Build Dependencies
 - `meck` - Mocking framework
@@ -303,20 +337,19 @@ application:set_env()
 **Key Targets:**
 - `make` - Build plugin
 - `make tests` - Run all tests
-- `make dialyzer` - Type checking
+- `make dialyze` - Type checking
 
 **Project Metadata:**
 - Project name: `aws`
 - Module: `aws_app`
 - Registered process: `aws_sup`
-- Version: 0.2.0
 
 ## CI/CD
 
 **GitHub Actions Workflows:**
 
 1. **build-test.yaml** - Main CI pipeline
-   - Tests against RabbitMQ versions: v3.13.7, v4.2.x, v4.3.x, main
+   - Tests against RabbitMQ versions: v3.13.7, v4.2.x, v4.3.x, v4.4.x, main
    - Matrix builds with different OTP/Elixir versions
    - Runs daily at 16:00 UTC
    - Restores cached RabbitMQ server builds
@@ -329,7 +362,7 @@ application:set_env()
 
 1. **No Disk Persistence**: Secrets never touch the filesystem
 2. **Memory-Only Processing**: PEM to DER conversion happens in memory
-3. **Credential Cleanup**: Temporary credentials are reset after use
+3. **Credential Cleanup**: Assumed-role credentials live only in an `aws_lib` state that is discarded when its work finishes: once at boot after ARN resolution, and per request in the auth validation endpoint when a request resolves an ARN
 4. **No Encrypted PEM Support**: Encrypted private keys are not supported (design choice)
 5. **IAM Role Assumption**: Supports cross-account access patterns
 6. **IMDSv2 Preference**: Defaults to more secure EC2 metadata service version
@@ -372,7 +405,7 @@ To support a new AWS service:
 
 1. Create service module (e.g., `aws_newservice.erl`)
 2. Implement `fetch_*/N` function
-3. Add service detection in `aws_arn_util:resolve_arn/1`
+3. Add service detection in `aws_arn_util:resolve_arn/2`
 4. Update documentation
 
 ### Adding New Configuration Keys
@@ -409,7 +442,7 @@ Based on the codebase structure, potential enhancements could include:
 1. Clone into RabbitMQ server deps directory
 2. Run `make` to build
 3. Run `make tests` to test
-4. Use `make dialyzer` for type checking
+4. Use `make dialyze` for type checking
 
 ### Testing with RabbitMQ
 The plugin integrates with RabbitMQ's test infrastructure and requires a full RabbitMQ server build for integration testing.
@@ -423,7 +456,6 @@ The plugin integrates with RabbitMQ's test infrastructure and requires a full Ra
 ## Documentation
 
 - **README.md** - User-facing documentation
-- **API.md** - HTTP API documentation
 - **CONTRIBUTING.md** - Contribution guidelines
 - **RELEASE.md** - Release process
 - **CHANGELOG.md** - Version history

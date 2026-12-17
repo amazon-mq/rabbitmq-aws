@@ -1,3 +1,8 @@
+%% Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+%% SPDX-License-Identifier: Apache-2.0
+%% vim:ft=erlang:
+%% -*- mode: erlang; -*-
+
 -module(aws_lib_sign_tests).
 
 -include_lib("eunit/include/eunit.hrl").
@@ -207,6 +212,30 @@ query_string_test_() ->
         end},
         {"undefined", fun() ->
             ?assertEqual([], aws_lib_sign:query_string(undefined))
+        end},
+        {"valueless key", fun() ->
+            ?assertEqual("uploads=", aws_lib_sign:query_string([{"uploads", true}]))
+        end},
+        {"RFC 3986 encoding", fun() ->
+            ?assertEqual(
+                "a=b%20c&b=x~y&c=%2B%26%3D%2A%0A&d=%C3%A9",
+                aws_lib_sign:query_string([
+                    {"d", "\x{e9}"}, {"c", "+&=*\n"}, {"b", "x~y"}, {"a", "b c"}
+                ])
+            )
+        end},
+        {"sorted by key, then by value", fun() ->
+            ?assertEqual(
+                "a=1&a=2&b=",
+                aws_lib_sign:query_string([{"b", true}, {"a", "2"}, {"a", "1"}])
+            )
+        end},
+        {"dissected from a request URI", fun() ->
+            {ok, URI} = aws_lib_uri:parse("https://s3.amazonaws.com/b/k?uploads&tag=a%20b"),
+            ?assertEqual(
+                "tag=a%20b&uploads=",
+                aws_lib_sign:query_string(aws_lib_uri:query(URI))
+            )
         end}
     ].
 

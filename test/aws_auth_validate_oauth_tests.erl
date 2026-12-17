@@ -336,7 +336,7 @@ jwks_non_200_test_() ->
 %% An httpc transport error -> connection_failed.
 jwks_connection_error_test_() ->
     {setup, fun setup_httpc_mock/0, fun teardown_httpc_mock/1, fun(_) ->
-        meck:expect(httpc, request, fun(_Method, _Req, _HttpOpts, _Opts, _Profile) ->
+        meck:expect(aws_auth_validate_httpc, request, fun(_Method, _Req, _HttpOpts, _Profile) ->
             {error,
                 {failed_connect, [{to_address, {"idp.example.com", 443}}, {inet, [], econnrefused}]}}
         end),
@@ -358,8 +358,8 @@ oidc_discovery_missing_jwks_uri_test_() ->
             <<"issuer">> => <<"https://idp.example.com">>,
             <<"authorization_endpoint">> => <<"https://idp.example.com/authorize">>
         }),
-        meck:expect(httpc, request, fun(_Method, _Req, _HttpOpts, _Opts, _Profile) ->
-            {ok, {{"HTTP/1.1", 200, "OK"}, [], DiscoveryBody}}
+        meck:expect(aws_auth_validate_httpc, request, fun(_Method, _Req, _HttpOpts, _Profile) ->
+            {ok, 200, DiscoveryBody}
         end),
         mock_arn_resolve_noop(),
         Result = aws_auth_validate_oauth:validate(issuer_body()),
@@ -377,13 +377,13 @@ oidc_discovery_success_test_() ->
             <<"jwks_uri">> => <<"https://idp.example.com/.well-known/jwks.json">>
         }),
         %% Sequence: first call = discovery, second call = JWKS fetch.
-        meck:expect(httpc, request, fun(_Method, Req, _HttpOpts, _Opts, _Profile) ->
+        meck:expect(aws_auth_validate_httpc, request, fun(_Method, Req, _HttpOpts, _Profile) ->
             Url = request_url(Req),
             case string:find(Url, "openid-configuration") of
                 nomatch ->
-                    {ok, {{"HTTP/1.1", 200, "OK"}, [], JwksBody}};
+                    {ok, 200, JwksBody};
                 _ ->
-                    {ok, {{"HTTP/1.1", 200, "OK"}, [], DiscoveryBody}}
+                    {ok, 200, DiscoveryBody}
             end
         end),
         mock_arn_resolve_noop(),
@@ -403,18 +403,18 @@ oidc_discovery_jwks_uri_ssrf_denied_test_() ->
         }),
         %% Sequence: first call = discovery, second call = JWKS fetch (never
         %% reached if the SSRF guard rejects the derived jwks_uri).
-        meck:expect(httpc, request, fun(_Method, Req, _HttpOpts, _Opts, _Profile) ->
+        meck:expect(aws_auth_validate_httpc, request, fun(_Method, Req, _HttpOpts, _Profile) ->
             Url = request_url(Req),
             case string:find(Url, "openid-configuration") of
-                nomatch -> {ok, {{"HTTP/1.1", 200, "OK"}, [], JwksBody}};
-                _ -> {ok, {{"HTTP/1.1", 200, "OK"}, [], DiscoveryBody}}
+                nomatch -> {ok, 200, JwksBody};
+                _ -> {ok, 200, DiscoveryBody}
             end
         end),
         mock_arn_resolve_noop(),
         Result = aws_auth_validate_oauth:validate(issuer_body()),
         [
             ?_assertMatch({error, input_invalid, _}, Result),
-            ?_assertEqual(1, meck:num_calls(httpc, request, '_'))
+            ?_assertEqual(1, meck:num_calls(aws_auth_validate_httpc, request, '_'))
         ]
     end}.
 
@@ -426,7 +426,7 @@ oidc_discovery_jwks_uri_ssrf_denied_test_() ->
 no_secret_in_error_test_() ->
     {setup, fun setup_httpc_mock/0, fun teardown_httpc_mock/1, fun(_) ->
         %% Simulate a TLS failure that includes secret bytes in the error term.
-        meck:expect(httpc, request, fun(_Method, _Req, _HttpOpts, _Opts, _Profile) ->
+        meck:expect(aws_auth_validate_httpc, request, fun(_Method, _Req, _HttpOpts, _Profile) ->
             {error, {failed_connect, [{tls_alert, {certificate_expired, "SECRET-PEM-DATA"}}]}}
         end),
         mock_arn_resolve_noop(),
@@ -1431,10 +1431,12 @@ issuer_body() ->
 setup_httpc_mock() ->
     %% Ensure no stale mocks from a prior group whose teardown was skipped.
     catch meck:unload(httpc),
+    catch meck:unload(aws_auth_validate_httpc),
     catch meck:unload(inets),
     catch meck:unload(inet),
     catch meck:unload(aws_arn_util),
     ok = meck:new(httpc, [unstick, non_strict]),
+    ok = meck:new(aws_auth_validate_httpc, [passthrough]),
     ok = meck:new(inets, [unstick, non_strict]),
     ok = meck:new(inet, [unstick, passthrough]),
     %% Create the aws_arn_util mock up front (passthrough) so a test's
@@ -1460,15 +1462,16 @@ setup_httpc_mock() ->
 
 teardown_httpc_mock(_) ->
     catch meck:unload(httpc),
+    catch meck:unload(aws_auth_validate_httpc),
     catch meck:unload(inets),
     catch meck:unload(inet),
     catch meck:unload(aws_arn_util),
     ok.
 
-%% Mock httpc:request to return a fixed HTTP response.
+%% Mock aws_auth_validate_httpc:request/4 to return a fixed HTTP response.
 mock_httpc_response(StatusCode, Body) when is_binary(Body) ->
-    meck:expect(httpc, request, fun(_Method, _Req, _HttpOpts, _Opts, _Profile) ->
-        {ok, {{"HTTP/1.1", StatusCode, "OK"}, [], Body}}
+    meck:expect(aws_auth_validate_httpc, request, fun(_Method, _Req, _HttpOpts, _Profile) ->
+        {ok, StatusCode, Body}
     end).
 
 %% Mock ARN resolution to succeed as a no-op (the pure-phase tests do not

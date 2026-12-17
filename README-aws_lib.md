@@ -2,7 +2,7 @@
 
 A focused AWS API client core for Erlang: request signing, credential management, and HTTP request lifecycle. Pure library - no OTP application, no processes, no shared state. All state is explicitly passed through function calls.
 
-Designed to be vendored inside the RabbitMQ broker with a minimal dependency footprint (`gun` and `thoas` only). It is not a general-purpose AWS SDK; for that, see [aws-erlang](https://github.com/aws-beam/aws-erlang) or [erlcloud](https://github.com/erlcloud/erlcloud).
+Designed to be vendored inside the RabbitMQ broker with a minimal dependency footprint (`gun`, plus `rabbit_json` from `rabbit_common`). It is not a general-purpose AWS SDK; for that, see [aws-erlang](https://github.com/aws-beam/aws-erlang) or [erlcloud](https://github.com/erlcloud/erlcloud).
 
 Originally forked from [gmr/httpc-aws](https://github.com/gmr/httpc-aws).
 

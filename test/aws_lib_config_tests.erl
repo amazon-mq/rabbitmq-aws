@@ -1,3 +1,8 @@
+%% Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+%% SPDX-License-Identifier: Apache-2.0
+%% vim:ft=erlang:
+%% -*- mode: erlang; -*-
+
 -module(aws_lib_config_tests).
 
 -include_lib("eunit/include/eunit.hrl").
@@ -110,6 +115,61 @@ config_file_data_test_() ->
             ?assertEqual(
                 Expectation,
                 aws_lib_config:config_file_data()
+            )
+        end},
+        {"dotted profile name", fun() ->
+            Lines = [
+                <<"[default]">>,
+                <<"region = us-east-1">>,
+                <<"[profile dev.team]">>,
+                <<"region = eu-west-1">>
+            ],
+            ?assertEqual(
+                [
+                    {"default", [{region, "us-east-1"}]},
+                    {"profile dev.team", [{region, "eu-west-1"}]}
+                ],
+                aws_lib_config:ini_parse_lines(Lines, none, none, [])
+            )
+        end},
+        {"comments are skipped", fun() ->
+            Lines = [
+                <<"[default]">>,
+                <<"# copied from [prod]">>,
+                <<"  ; region = eu-west-1">>,
+                <<"region = us-east-1">>
+            ],
+            ?assertEqual(
+                [{"default", [{region, "us-east-1"}]}],
+                aws_lib_config:ini_parse_lines(Lines, none, none, [])
+            )
+        end},
+        {"brackets in a value", fun() ->
+            Lines = [
+                <<"[default]">>,
+                <<"aws_secret_access_key = abc[x]def">>,
+                <<"region = us-east-1">>
+            ],
+            ?assertEqual(
+                [
+                    {"default", [
+                        {aws_secret_access_key, "abc[x]def"}, {region, "us-east-1"}
+                    ]}
+                ],
+                aws_lib_config:ini_parse_lines(Lines, none, none, [])
+            )
+        end},
+        {"non-ASCII profile name", fun() ->
+            Lines = [<<"[profile Å]"/utf8>>, <<"region = eu-north-1">>],
+            ?assertEqual(
+                [{"profile Å", [{region, "eu-north-1"}]}],
+                aws_lib_config:ini_parse_lines(Lines, none, none, [])
+            )
+        end},
+        {"empty section", fun() ->
+            ?assertEqual(
+                [{"default", []}],
+                aws_lib_config:ini_parse_lines([<<"[default]">>, <<"">>], none, none, [])
             )
         end},
         {"file does not exist", fun() ->
@@ -252,6 +312,17 @@ credentials_test_() ->
                 ?assertEqual("bar2", Creds#aws_credentials.secret_key),
                 ?assertEqual(undefined, Creds#aws_credentials.security_token),
                 ?assertEqual(S, S1)
+            end},
+            {"from config file with only the key in profile", fun() ->
+                setup_test_config_env_var(),
+                setup_test_credentials_env_var(),
+                S = #aws_config{},
+                meck:expect(aws_lib, ensure_imdsv2_token_valid, 1, {ok, undefined, S}),
+                mock_gun_imdsv2_failure(),
+                ?assertEqual(
+                    {error, undefined},
+                    aws_lib_config:credentials("only-key", S)
+                )
             end},
             {"from config file with bad profile", fun() ->
                 setup_test_config_env_var(),
@@ -543,6 +614,27 @@ parse_iso8601_test_() ->
             Value = "2016-05-19T18:25:23Z",
             Expectation = {{2016, 5, 19}, {18, 25, 23}},
             ?assertEqual(Expectation, aws_lib_config:parse_iso8601_timestamp(Value))
+        end},
+        {"offsets are converted to UTC", fun() ->
+            [
+                ?assertEqual(Expectation, aws_lib_config:parse_iso8601_timestamp(Value))
+             || {Value, Expectation} <- [
+                    {"2026-08-03T20:00:42+00:00", {{2026, 8, 3}, {20, 0, 42}}},
+                    {"2026-08-03T20:00:42+05:30", {{2026, 8, 3}, {14, 30, 42}}},
+                    {"2026-08-03T20:00:42+0530", {{2026, 8, 3}, {14, 30, 42}}},
+                    {"2026-08-03T23:00:42-0800", {{2026, 8, 4}, {7, 0, 42}}}
+                ]
+            ]
+        end},
+        {"fractional seconds and no zone", fun() ->
+            ?assertEqual(
+                {{2026, 8, 3}, {20, 0, 42}},
+                aws_lib_config:parse_iso8601_timestamp(<<"2026-08-03T20:00:42.123Z">>)
+            ),
+            ?assertEqual(
+                {{2026, 8, 3}, {20, 0, 42}},
+                aws_lib_config:parse_iso8601_timestamp("2026-08-03T20:00:42")
+            )
         end}
     ].
 
@@ -560,6 +652,15 @@ profile_test_() ->
 
 read_file_test_() ->
     [
+        {"invalid UTF-8", fun() ->
+            Path = filename:join([filename:absname("."), "invalid_utf8.ini"]),
+            ok = file:write_file(Path, <<"[default]\nregion = \xff\n">>),
+            try
+                ?assertEqual({error, invalid_utf8}, aws_lib_config:read_file(Path))
+            after
+                file:delete(Path)
+            end
+        end},
         {"file does not exist", fun() ->
             ?assertEqual(
                 {error, enoent},

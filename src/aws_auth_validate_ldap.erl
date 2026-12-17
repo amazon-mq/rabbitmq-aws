@@ -66,8 +66,6 @@
 
 -include_lib("eldap/include/eldap.hrl").
 
--define(DEFAULT_TIMEOUT_MS, 5_000).
-
 %% Default LDAP port when the request omits `port'. Mirrors the broker's
 %% rabbit_auth_backend_ldap default (application env `port', 389 -- the broker
 %% does NOT bump to 636 for TLS), so a config that omits port validates the same
@@ -115,7 +113,12 @@
     <<"tlsv1">>
 ]).
 
+%% `eldap:open/2' tries the servers one after another, each with the connection
+%% timeout, so the list length bounds how long one request can hold a slot.
+-define(MAX_SERVERS, 16).
+
 -define(REASON_BAD_SERVERS, <<"servers must be a non-empty list of non-empty strings">>).
+-define(REASON_TOO_MANY_SERVERS, <<"servers must have at most 16 entries">>).
 -define(REASON_BLOCKED_SERVER,
     <<"one or more server addresses resolve to a blocked network range">>
 ).
@@ -244,7 +247,7 @@ validate(Body) when is_map(Body) ->
 %% visible only to this request's ARN resolutions and are discarded when the
 %% request ends.
 resolve_request_state(Params) ->
-    case configured_assume_role_arn() of
+    case aws_arn_config:configured_assume_role_arn() of
         none ->
             {error, config_conflict, ?REASON_NO_ASSUME_ROLE};
         RoleArn ->
@@ -253,10 +256,6 @@ resolve_request_state(Params) ->
                 {error, _} -> {error, input_invalid, ?REASON_ASSUME_ROLE}
             end
     end.
-
-%% The operator-configured boot-time assume role (shared helper).
-configured_assume_role_arn() ->
-    aws_auth_validate_ssl:configured_assume_role_arn().
 
 %%--------------------------------------------------------------------
 %% Input parsing
@@ -277,7 +276,7 @@ parse_input(Body) ->
         fun parse_username/2,
         fun parse_queries/2
     ],
-    parse_input(Steps, Body, #{timeout => connection_timeout_ms()}).
+    parse_input(Steps, Body, #{timeout => aws_auth_validate_config:connection_timeout_ms()}).
 
 parse_input([], _Body, Acc) ->
     {ok, Acc};
@@ -289,6 +288,8 @@ parse_input([Step | Rest], Body, Acc0) ->
 
 parse_servers(Body, Acc) ->
     case maps:get(<<"servers">>, Body, undefined) of
+        Servers when is_list(Servers), length(Servers) > ?MAX_SERVERS ->
+            {error, input_invalid, ?REASON_TOO_MANY_SERVERS};
         Servers when is_list(Servers), Servers =/= [] ->
             case lists:all(fun is_nonempty_binary/1, Servers) of
                 true ->
@@ -767,6 +768,14 @@ do_ldap_connect(
 verify_connected_peer(Handle) ->
     check_peer_ip(Handle).
 
+%% eldap:info/1 is specced as returning connection_info() unconditionally, so
+%% dialyzer considers the fallback clause unreachable. The spec is optimistic:
+%% info/1 returns recv/1's result, and recv/1 answers
+%% {error, {internal_error, Reason}} if the eldap process exits first. The clause
+%% is therefore reachable in practice, and it must stay because this function
+%% fails closed -- dropping it would turn a dead connection into a
+%% function_clause instead of `blocked'.
+-dialyzer({no_match, check_peer_ip/1}).
 check_peer_ip(Handle) ->
     case eldap:info(Handle) of
         #{socket := Sock, socket_type := ssl} -> peer_allowed(ssl:peername(Sock));
@@ -1164,9 +1173,6 @@ build_tls_opts(true, SslOpts) ->
 resolve_arn(Arn, State) when is_binary(Arn) ->
     aws_auth_validate_ssl:resolve_arn(Arn, State).
 
-connection_timeout_ms() ->
-    aws_auth_validate_ssl:connection_timeout_ms(#{default => ?DEFAULT_TIMEOUT_MS, max => 60_000}).
-
 %% Server-side LDAP search time limit, in whole seconds, for the post-bind
 %% probes (dn_lookup, principal resolution, membership/existence). This is the
 %% protocol-level timeLimit, which is server-COOPERATIVE: a compliant server
@@ -1176,4 +1182,4 @@ connection_timeout_ms() ->
 %% config (ms -> s, rounded up, floored at 1s) so it tracks the operator's
 %% configured budget.
 search_time_limit_seconds() ->
-    max(1, (connection_timeout_ms() + 999) div 1000).
+    max(1, (aws_auth_validate_config:connection_timeout_ms() + 999) div 1000).

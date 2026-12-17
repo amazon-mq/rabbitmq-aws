@@ -128,10 +128,6 @@
     <<"PS512">>
 ]).
 
-%% Default per-request timeout (ms) when auth_validation_connection_timeout_ms
-%% is unset. Matches the LDAP/HTTP backends' default.
--define(DEFAULT_TIMEOUT_MS, 5_000).
-
 %% ssl_options surface, identical to the HTTP backend's (auth_oauth2.ssl_options.*
 %% has the same shape as auth_http.ssl_options.*).
 -define(SSL_OPTION_KEYS, [
@@ -388,7 +384,7 @@ parse_input(Body) ->
         %% before any ARN resolution or outbound request.
         fun guard_urls/2
     ],
-    parse_input(Steps, Body, #{timeout => connection_timeout_ms()}).
+    parse_input(Steps, Body, #{timeout => aws_auth_validate_config:connection_timeout_ms()}).
 
 parse_input([], _Body, Acc) ->
     {ok, Acc};
@@ -1045,10 +1041,12 @@ discover_jwks_uri(IssuerUrl, SslOpts, Timeout, Profile) ->
                     {autoredirect, false}
                 ] ++ ssl_http_opt(Host, SslOpts),
             Request = {PinnedDiscoveryStr, [{"host", Host}]},
-            case httpc:request(get, Request, HttpOpts, [{body_format, binary}], Profile) of
-                {ok, {{_Vsn, 200, _Phrase}, _Headers, Body}} ->
+            case aws_auth_validate_httpc:request(get, Request, HttpOpts, Profile) of
+                {ok, 200, Body} ->
                     parse_discovery_doc(Body);
-                {ok, {{_Vsn, _Code, _Phrase}, _Headers, _Body}} ->
+                {ok, _Code, _Body} ->
+                    {error, auth_failed, ?REASON_DISCOVERY};
+                {error, body_too_large} ->
                     {error, auth_failed, ?REASON_DISCOVERY};
                 {error, Reason} ->
                     classify_http_error(Reason)
@@ -1090,13 +1088,15 @@ fetch_and_validate_jwks(JwksUrl, SslOpts, Timeout, Profile) ->
                     {autoredirect, false}
                 ] ++ ssl_http_opt(Host, SslOpts),
             Request = {UrlStr, [{"host", Host}]},
-            case httpc:request(get, Request, HttpOpts, [{body_format, binary}], Profile) of
-                {ok, {{_Vsn, 200, _Phrase}, _Headers, Body}} ->
+            case aws_auth_validate_httpc:request(get, Request, HttpOpts, Profile) of
+                {ok, 200, Body} ->
                     case parse_jwks(Body) of
                         {ok, Keys} -> {ok, Keys};
                         error -> {error, auth_failed, ?REASON_ENDPOINT}
                     end;
-                {ok, {{_Vsn, _Code, _Phrase}, _Headers, _Body}} ->
+                {ok, _Code, _Body} ->
+                    {error, auth_failed, ?REASON_ENDPOINT};
+                {error, body_too_large} ->
                     {error, auth_failed, ?REASON_ENDPOINT};
                 {error, Reason} ->
                     classify_http_error(Reason)
@@ -1191,6 +1191,3 @@ build_client_ssl_opts(#{ssl_options := Map} = Params) ->
             HostnameCheck = aws_auth_validate_ssl:hostname_check_mode(Map),
             aws_auth_validate_ssl:apply_verify_default(Opts, VerifyExplicit, HostnameCheck)
     end.
-
-connection_timeout_ms() ->
-    aws_auth_validate_ssl:connection_timeout_ms(#{default => ?DEFAULT_TIMEOUT_MS, max => 60_000}).

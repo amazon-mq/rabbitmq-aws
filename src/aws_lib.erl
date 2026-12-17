@@ -1,3 +1,8 @@
+%% Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+%% SPDX-License-Identifier: Apache-2.0
+%% vim:ft=erlang:
+%% -*- mode: erlang; -*-
+
 %% ====================================================================
 %% @author Gavin M. Roy <gavinmroy@gmail.com>
 %% @copyright 2016, Gavin M. Roy
@@ -43,7 +48,7 @@
 -endif.
 
 -include("aws_lib.hrl").
--include_lib("kernel/include/logger.hrl").
+-include("aws.hrl").
 
 -opaque aws_state() :: #aws_state{}.
 
@@ -303,7 +308,7 @@ set_credentials(AccessKey, SecretAccessKey, SecurityToken, State) ->
 %%      If the credentials are not available or have expired, then refresh them before performing the request.
 %% @end
 ensure_credentials_valid(State) ->
-    ?LOG_DEBUG("Making sure AWS credentials are available and still valid"),
+    ?AWS_LOG_DEBUG("Making sure AWS credentials are available and still valid", []),
     case has_credentials(State) of
         true ->
             {ok, State};
@@ -471,9 +476,9 @@ do_refresh_credentials(State0) ->
     % Get or detect region
     {Region, State1} =
         case State0#aws_state.config of
-            #aws_config{region = undefined} ->
-                {ok, R, _} = aws_lib_config:region(#aws_config{}),
-                {R, State0#aws_state{config = #aws_config{region = R}}};
+            #aws_config{region = undefined} = Config0 ->
+                {ok, R, Config1} = aws_lib_config:region(Config0),
+                {R, State0#aws_state{config = Config1#aws_config{region = R}}};
             #aws_config{region = R} ->
                 {R, State0}
         end,
@@ -521,15 +526,15 @@ local_time() ->
 %% @doc Determine whether or not an Imdsv2Token has expired.
 %% @end
 expired_imdsv2_token(undefined) ->
-    ?LOG_DEBUG("EC2 IMDSv2 token has not yet been obtained"),
+    ?AWS_LOG_DEBUG("EC2 IMDSv2 token has not yet been obtained", []),
     true;
 expired_imdsv2_token(#imdsv2token{expiration = undefined}) ->
-    ?LOG_DEBUG("EC2 IMDSv2 token is not available"),
+    ?AWS_LOG_DEBUG("EC2 IMDSv2 token is not available", []),
     true;
 expired_imdsv2_token(#imdsv2token{expiration = Expiration}) ->
     Now = calendar:datetime_to_gregorian_seconds(local_time()),
     HasExpired = Now >= Expiration,
-    ?LOG_DEBUG("EC2 IMDSv2 token has expired: ~tp", [HasExpired]),
+    ?AWS_LOG_DEBUG("EC2 IMDSv2 token has expired: ~tp", [HasExpired]),
     HasExpired.
 
 -spec get_imdsv2_token(State :: aws_state()) -> {ok, imdsv2token() | undefined}.
@@ -574,7 +579,7 @@ ensure_imdsv2_token_valid(State0) ->
 %% @doc Invoke an API call to an AWS service.
 %% @end
 api_get_request(Service, Path, State) ->
-    ?LOG_DEBUG("invoking AWS get request {Service: ~tp; Path: ~tp}...", [Service, Path]),
+    ?AWS_LOG_DEBUG("invoking AWS get request {Service: ~tp; Path: ~tp}...", [Service, Path]),
     api_request_with_retries(
         Service,
         get,
@@ -598,7 +603,7 @@ api_get_request(Service, Path, State) ->
 %%      format.
 %% @end
 api_post_request(Service, Path, Body, Headers, State) ->
-    ?LOG_DEBUG("invoking AWS post request {Service: ~tp; Path: ~tp}...", [Service, Path]),
+    ?AWS_LOG_DEBUG("invoking AWS post request {Service: ~tp; Path: ~tp}...", [Service, Path]),
     api_request_with_retries(
         Service,
         post,
@@ -619,11 +624,11 @@ instance_volumes(State0 = #aws_state{config = Config0}) ->
             Path =
                 "/?Action=DescribeVolumes&Filter.1.Name=attachment.instance-id&Filter.1.Value.1=" ++
                     InstanceId ++ "&Version=2016-11-15",
-            case aws_lib:api_get_request("ec2", Path, State0) of
-                {ok, Response, _State1} ->
+            case aws_lib:api_get_request("ec2", Path, State0#aws_state{config = Config1}) of
+                {ok, Response, State1} ->
                     case parse_volumes_response(Response) of
                         {ok, Volumes} ->
-                            {ok, Volumes, State0#aws_state{config = Config1}};
+                            {ok, Volumes, State1};
                         Error ->
                             Error
                     end;
@@ -673,7 +678,7 @@ api_request_with_retries(Service, Method, Path, Body, Headers, Retries, BackoffB
                     perform_request_reuse(Service, Method, Headers, Path, Body, [], State1, ConnIn),
                 case Result of
                     {ok, {_RespHeaders, Payload}, State2} ->
-                        ?LOG_DEBUG("AWS request: ~ts~nResponse: ~tp", [Path, Payload]),
+                        ?AWS_LOG_DEBUG("AWS request succeeded: ~ts", [Path]),
                         State3 = finish_conn(Conn1, State2),
                         %% finish_conn/2 has reconciled the connection into
                         %% State3; drop it from the carried context so the outer
@@ -685,12 +690,13 @@ api_request_with_retries(Service, Method, Path, Body, Headers, Retries, BackoffB
                         %% on an HTTP error) or a tuple such as
                         %% {gun_open_failed, Reason} on a connection failure, so
                         %% use ~tp rather than ~ts.
-                        ?LOG_WARNING("Error occurred: ~tp", [Message]),
+                        ?AWS_LOG_WARNING("Error occurred: ~tp", [Message]),
                         case Response of
                             {_, Payload} ->
-                                ?LOG_WARNING("Failed AWS request: ~ts~nResponse: ~tp", [
-                                    Path, Payload
-                                ]);
+                                ?AWS_LOG_WARNING(
+                                    "Failed AWS request: ~ts~nResponse: ~ts",
+                                    [Path, aws_log:format_term(Payload)]
+                                );
                             _ ->
                                 ok
                         end,
@@ -705,7 +711,7 @@ api_request_with_retries(Service, Method, Path, Body, Headers, Retries, BackoffB
                                 %% on every exit path).
                                 %% Log at ERROR level so log-level alerting still
                                 %% sees a permanent failure.
-                                ?LOG_ERROR(
+                                ?AWS_LOG_ERROR(
                                     "Request to AWS service has failed with a permanent error: ~tp",
                                     [Message]
                                 ),
@@ -733,12 +739,12 @@ api_request_with_retries(Service, Method, Path, Body, Headers, Retries, BackoffB
     OnRetry = fun(AttemptNumber, _Error, _Ctx) ->
         %% AttemptNumber is 1-based; after N attempts, Retries - N remain.
         Remaining = Retries - AttemptNumber,
-        ?LOG_WARNING("Will retry AWS request, remaining retries: ~b", [Remaining]),
+        ?AWS_LOG_WARNING("Will retry AWS request, remaining retries: ~b", [Remaining]),
         ok
     end,
 
     OnExhausted = fun(_TotalAttempts, _LastAttemptError, {_St, _Co, LastErr}) ->
-        ?LOG_ERROR("Request to AWS service has failed after ~b retries", [?MAX_RETRIES]),
+        ?AWS_LOG_ERROR("Request to AWS service has failed after ~b retries", [?MAX_RETRIES]),
         %% Surface the last attempt's decoded AWS error so the caller can act on
         %% the service error code (throttling vs invalid parameter vs access
         %% denied) rather than a generic string (issue #82).
@@ -992,9 +998,10 @@ gun_request(Method, URI, Headers, Body, Options) ->
 %% Build aws_lib_httpc open options from the request Options and Transport:
 %% derive Gun protocols from the requested HTTP version, use the given transport
 %% (TLS or plain TCP), and thread the connect and request timeouts through. The
-%% transport is scheme-driven (see aws_lib_uri:transport/1) rather than derived
-%% from the port, so an https endpoint on a non-443 port still uses TLS and an
-%% http override stays plaintext.
+%% connect timeout defaults to the request timeout. The transport is
+%% scheme-driven (see aws_lib_uri:transport/1) rather than derived from the
+%% port, so an https endpoint on a non-443 port still uses TLS and an http
+%% override stays plaintext.
 gun_open_opts(Transport, Options) when Transport =:= tls; Transport =:= tcp ->
     HttpVersion = proplists:get_value(version, Options, "HTTP/1.1"),
     Protocols =
@@ -1006,11 +1013,12 @@ gun_open_opts(Transport, Options) when Transport =:= tls; Transport =:= tcp ->
             % Default: try HTTP/2, fallback to HTTP/1.1
             _ -> [http2, http]
         end,
+    Timeout = proplists:get_value(timeout, Options, ?DEFAULT_API_TIMEOUT),
     #{
         transport => Transport,
         protocols => Protocols,
-        connect_timeout => proplists:get_value(connect_timeout, Options, infinity),
-        timeout => proplists:get_value(timeout, Options, ?DEFAULT_API_TIMEOUT)
+        connect_timeout => proplists:get_value(connect_timeout, Options, Timeout),
+        timeout => Timeout
     }.
 
 -spec parse_volumes_response(term()) -> {'ok', volumes_list()} | {'error', 'parse_error'}.

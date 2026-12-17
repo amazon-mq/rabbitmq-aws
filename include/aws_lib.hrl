@@ -1,3 +1,8 @@
+%% Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+%% SPDX-License-Identifier: Apache-2.0
+%% vim:ft=erlang:
+%% -*- mode: erlang; -*-
+
 %% ====================================================================
 %% @author Gavin M. Roy <gavinmroy@gmail.com>
 %% @copyright 2016, Gavin M. Roy
@@ -57,11 +62,6 @@
 -define(BACKOFF_BASE_MILLIS, 500).
 -define(BACKOFF_CAP_MILLIS, 10000).
 -define(MAX_RETRIES, 5).
-
--define(AWS_CREDENTIALS_TABLE, aws_credentials).
-
-%% TODO LRB
-%% -define(AWS_CONFIG_TABLE, aws_config).
 
 -type access_key() :: nonempty_string().
 -type secret_access_key() :: nonempty_string().

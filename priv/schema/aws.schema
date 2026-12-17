@@ -129,6 +129,42 @@
      [{list_to_binary(lists:last(Key)), Value} || {Key, Value} <- Settings]
  end}.
 
+%% @doc Optional per-method request-field allowlist. Narrows the fields a
+%% backend will accept to the intersection of this list and the backend's own
+%% allowed_fields/0; it can only remove fields, never add one, so an operator
+%% cannot use it to widen the surface. Leave a method unset to accept the
+%% backend's full default set. The value is a comma-separated list of field
+%% names. Example:
+%%   aws.auth_validation.allowed_fields.ldap = servers,port,user_dn,password_arn
+%% Unknown method names are rejected at translation time (see below); an
+%% unknown field name is not an error, it simply never matches during the
+%% runtime intersection.
+{mapping, "aws.auth_validation.allowed_fields.$method", "aws.auth_validation_allowed_fields",
+    [{datatype, string}]}.
+
+{translation, "aws.auth_validation_allowed_fields",
+ fun(Conf) ->
+     Valid = [<<"ldap">>, <<"http">>, <<"oauth">>, <<"tls">>],
+     Settings = cuttlefish_variable:filter_by_prefix("aws.auth_validation.allowed_fields", Conf),
+     [
+         begin
+             Method = list_to_binary(lists:last(Key)),
+             lists:member(Method, Valid) orelse
+                 cuttlefish:invalid(
+                     "aws.auth_validation.allowed_fields.~s: unknown method "
+                     "(valid methods: ldap, http, oauth, tls)",
+                     [Method]
+                 ),
+             Fields = [
+                 list_to_binary(string:trim(F))
+                 || F <- string:tokens(Value, ","), string:trim(F) =/= ""
+             ],
+             {Method, Fields}
+         end
+         || {Key, Value} <- Settings
+     ]
+ end}.
+
 %% Note: none of the settings below declare a schema {default, ...}. A
 %% defaulted mapping is emitted into every generated config, which breaks
 %% config_schema_SUITE's exact-match snippets. Effective defaults are
@@ -147,7 +183,7 @@
 
 %% @doc Maximum concurrent outbound auth-validation connections (effective
 %% default 5). The 1..100 bound is enforced at runtime by
-%% aws_sup:get_int_env/3, which falls back to the default for an out-of-range
+%% aws_app_env:get_int_env/4, which falls back to the default for an out-of-range
 %% value. Plain `integer' datatype: see the max_body_size note above.
 {mapping, "aws.auth_validation.max_concurrent", "aws.auth_validation_max_concurrent",
     [{datatype, integer}]}.
@@ -257,3 +293,42 @@ fun(Conf) ->
         {"aws.arns.auth_oauth2.oauth_providers.https.cacertfile", aws_arn_config_oauth2, providers_https_cacertfile}
     ])
 end}.
+
+%% @doc Main toggle for the node-health detector (default DISABLED). When
+%% off, no worker runs and no peer-health metrics are registered. Like
+%% aws.auth_validation.enabled, the default lives in code
+%% (aws_node_health_config:enabled/0 reads this with a `false' fallback) and is
+%% intentionally NOT declared here so the key is only emitted into the
+%% generated config when an operator sets it.
+{mapping, "aws.node_health.enabled", "aws.node_health_enabled",
+    [{datatype, {enum, [true, false]}}]}.
+
+%% @doc Sampling and recompute period in milliseconds (effective default
+%% 1000). The bounds (500..60000) are enforced at runtime by
+%% aws_node_health_config:get_int/4, which falls back to the default for a value
+%% below the 500 ms floor or otherwise out of range.
+{mapping, "aws.node_health.interval_ms", "aws.node_health_interval_ms",
+    [{datatype, integer}]}.
+
+%% @doc Number of snapshots retained in the rolling decision window (effective
+%% default 30). Bound enforced at runtime by aws_node_health_config:get_int/3.
+{mapping, "aws.node_health.window", "aws.node_health_window",
+    [{datatype, integer}]}.
+
+%% @doc Drop a peer's row from the matrix if it has not refreshed within this
+%% many ticks (effective default 5). Bound enforced at runtime by
+%% aws_node_health_config:get_int/3.
+{mapping, "aws.node_health.stale_ticks", "aws.node_health_stale_ticks",
+    [{datatype, integer}]}.
+
+%% @doc Hysteresis: a peer must be the raw suspect for this many consecutive
+%% ticks before its `suspected' flag is published (effective default 3). Bound
+%% enforced at runtime by aws_node_health_config:get_int/3.
+{mapping, "aws.node_health.confirm_ticks", "aws.node_health_confirm_ticks",
+    [{datatype, integer}]}.
+
+%% @doc Hysteresis: a published suspect stays suspected until it is no longer the
+%% raw suspect for this many consecutive ticks (effective default 3). Bound
+%% enforced at runtime by aws_node_health_config:get_int/3.
+{mapping, "aws.node_health.clear_ticks", "aws.node_health_clear_ticks",
+    [{datatype, integer}]}.

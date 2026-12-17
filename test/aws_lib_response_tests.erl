@@ -1,3 +1,8 @@
+%% Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+%% SPDX-License-Identifier: Apache-2.0
+%% vim:ft=erlang:
+%% -*- mode: erlang; -*-
+
 -module(aws_lib_response_tests).
 
 -include_lib("eunit/include/eunit.hrl").
@@ -158,8 +163,23 @@ classify_response_test_() ->
         {"an unfollowed 3xx is not retriable", fun() ->
             ?assertEqual(not_retriable, Classify(Resp(302, <<"text/xml">>, <<>>)))
         end},
+        {"a throttling error code inside an array is retriable", fun() ->
+            ?assertEqual(
+                retriable,
+                Classify(
+                    Resp(
+                        400,
+                        <<"application/json">>,
+                        <<"{\"Errors\": [{\"Code\": \"ThrottlingException\"}]}">>
+                    )
+                )
+            )
+        end},
         {"a transport error is retriable", fun() ->
             ?assertEqual(retriable, Classify({error, timeout}))
+        end},
+        {"a 5xx with an undecodable body is retriable", fun() ->
+            ?assertEqual(retriable, Classify(Resp(503, <<"text/xml">>, <<"<html><body>">>)))
         end},
         {"a 2xx success stays total", fun() ->
             ?assertEqual(retriable, Classify(Resp(200, <<"application/json">>, <<"{}">>)))
@@ -189,6 +209,24 @@ format_response_test_() ->
                 {error, "Internal Server Error",
                     {[{"Content-Type", "text/xml"}], [{"error", "Boom"}]}},
             ?assertEqual(Expectation, aws_lib_response:format_response(Response))
+        end},
+        {"an error body that does not match its content type is kept raw", fun() ->
+            Html = <<"<html><body><h1>503 Service Temporarily Unavailable</h1>">>,
+            Text = <<"upstream connect error">>,
+            Cases = [
+                {503, [{<<"content-type">>, <<"text/xml">>}], Html},
+                {500, [], Html},
+                {503, [{<<"content-type">>, <<"application/x-amz-json-1.1">>}], Text}
+            ],
+            [
+                ?assertEqual(
+                    {error, "msg", {Headers, Body}},
+                    aws_lib_response:format_response(
+                        {ok, {{"HTTP/1.1", Status, "msg"}, Headers, Body}}
+                    )
+                )
+             || {Status, Headers, Body} <- Cases
+            ]
         end},
         {"201 Created is a success", fun() ->
             Response =

@@ -1,8 +1,15 @@
+%% Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+%% SPDX-License-Identifier: Apache-2.0
+%% vim:ft=erlang:
+%% -*- mode: erlang; -*-
+
 -module(aws_lib_tests).
 
 -include_lib("eunit/include/eunit.hrl").
 
 -include("aws_lib.hrl").
+
+-export([log/2]).
 
 %% Test helper functions
 setup() ->
@@ -56,6 +63,16 @@ init_test_() ->
                 ?assertEqual(undefined, Creds#aws_credentials.security_token),
                 {ok, Region} = aws_lib:get_region(State1),
                 ?assertEqual("us-west-3", Region),
+                os:unsetenv("AWS_ACCESS_KEY_ID"),
+                os:unsetenv("AWS_SECRET_ACCESS_KEY")
+            end},
+            {"keeps the timeout when the region is detected", fun() ->
+                {ok, State0} = aws_lib:set_timeout(5000, aws_lib:new()),
+                os:putenv("AWS_ACCESS_KEY_ID", "key"),
+                os:putenv("AWS_SECRET_ACCESS_KEY", "secret"),
+                {ok, State1} = aws_lib:refresh_credentials(State0),
+                ?assertEqual({ok, "us-west-3"}, aws_lib:get_region(State1)),
+                ?assertEqual(5000, aws_lib:get_timeout(State1)),
                 os:unsetenv("AWS_ACCESS_KEY_ID"),
                 os:unsetenv("AWS_SECRET_ACCESS_KEY")
             end},
@@ -147,6 +164,25 @@ gun_open_opts_transport_test_() ->
         end}
     ].
 
+gun_open_opts_connect_timeout_test_() ->
+    [
+        {"defaults to the API timeout", fun() ->
+            ?assertMatch(#{connect_timeout := 30000}, aws_lib:gun_open_opts(tls, []))
+        end},
+        {"defaults to the request timeout", fun() ->
+            ?assertMatch(
+                #{connect_timeout := 5000, timeout := 5000},
+                aws_lib:gun_open_opts(tls, [{timeout, 5000}])
+            )
+        end},
+        {"an explicit connect timeout wins", fun() ->
+            ?assertMatch(
+                #{connect_timeout := 1000, timeout := 5000},
+                aws_lib:gun_open_opts(tls, [{timeout, 5000}, {connect_timeout, 1000}])
+            )
+        end}
+    ].
+
 endpoint_host_test_() ->
     [
         {"dynamodb service", fun() ->
@@ -206,6 +242,38 @@ parse_volumes_response_test_() ->
             ?assertEqual([], proplists:get_value(attachment, V2))
         end}
     ].
+
+instance_volumes_test_() ->
+    {foreach,
+        fun() ->
+            meck:new(aws_lib, [passthrough]),
+            meck:new(aws_lib_config, [passthrough])
+        end,
+        fun(_) ->
+            meck:unload(aws_lib_config),
+            meck:unload(aws_lib)
+        end,
+        [
+            {"returns the state from the request", fun() ->
+                State0 = aws_lib:new("us-east-1"),
+                meck:expect(aws_lib_config, instance_id, fun(C) ->
+                    {ok, "i-1", C#aws_config{imdsv2_token = #imdsv2token{token = "t"}}}
+                end),
+                meck:expect(aws_lib, api_get_request, fun("ec2", _Path, S) ->
+                    ?assertMatch(
+                        #aws_config{imdsv2_token = #imdsv2token{token = "t"}}, S#aws_state.config
+                    ),
+                    {ok, [{"DescribeVolumesResponse", [{"volumeSet", []}]}], S#aws_state{
+                        reuse_conn = none
+                    }}
+                end),
+                {ok, [], State1} = aws_lib:instance_volumes(State0),
+                ?assertEqual(none, State1#aws_state.reuse_conn),
+                ?assertMatch(
+                    #aws_config{imdsv2_token = #imdsv2token{token = "t"}}, State1#aws_state.config
+                )
+            end}
+        ]}.
 
 timeout_test_() ->
     [
@@ -589,6 +657,27 @@ api_get_request_test_() ->
                 ?assertEqual([{"data", "value"}], Body),
                 ?assert(is_record(State1, aws_state)),
                 meck:validate(gun)
+            end},
+            {"a successful response payload is not logged", fun() ->
+                State0 = set_test_credentials("Key", "AccessKey", undefined, {
+                    {3016, 4, 1}, {12, 0, 0}
+                }),
+                {ok, State} = aws_lib:set_region("us-east-1", State0),
+                meck:expect(gun, open, fun(_, _, _) -> {ok, pid} end),
+                meck:expect(gun, close, fun(_) -> ok end),
+                meck:expect(gun, await_up, fun(_, _) -> {ok, protocol} end),
+                meck:expect(gun, get, fun(_Pid, _Path, _Headers) -> nofin end),
+                meck:expect(gun, await, fun(_Pid, _, _) ->
+                    {response, nofin, 200, [{<<"content-type">>, <<"application/json">>}]}
+                end),
+                meck:expect(gun, await_body, fun(_Pid, _, _) ->
+                    {ok, <<"{\"SecretString\": \"s3cr3t\"}">>}
+                end),
+                Messages = capture_log(fun() ->
+                    {ok, _, _} = aws_lib:api_get_request("AWS", "API", State)
+                end),
+                ?assert(lists:any(fun(M) -> string:find(M, "API") =/= nomatch end, Messages)),
+                ?assertNot(lists:any(fun(M) -> string:find(M, "s3cr3t") =/= nomatch end, Messages))
             end},
             {"AWS service API request failed - API error with persistent failure", fun() ->
                 State0 = set_test_credentials("ExpiredKey", "ExpiredAccessKey", undefined, {
@@ -1371,3 +1460,28 @@ backoff_between_attempts_only_test_() ->
             end}
         ]
     }.
+
+capture_log(Fun) ->
+    #{level := Level} = logger:get_primary_config(),
+    ok = logger:set_primary_config(level, debug),
+    ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{pid => self()}}),
+    try
+        Fun(),
+        collect_log([])
+    after
+        logger:remove_handler(?MODULE),
+        logger:set_primary_config(level, Level)
+    end.
+
+collect_log(Acc) ->
+    receive
+        {log, Message} -> collect_log([Message | Acc])
+    after 0 -> lists:reverse(Acc)
+    end.
+
+log(#{msg := {string, String}}, #{config := #{pid := Pid}}) ->
+    Pid ! {log, unicode:characters_to_list(String)};
+log(#{msg := {report, _}}, _) ->
+    ok;
+log(#{msg := {Format, Args}}, #{config := #{pid := Pid}}) ->
+    Pid ! {log, lists:flatten(io_lib:format(Format, Args))}.
