@@ -153,27 +153,20 @@ sparsely_observed_peer_is_not_attributed_test() ->
 %% flap-based P1 path used to miss the exact case it exists to catch. The fix
 %% picks the P1 candidate by flap count, independently of median.
 p1_low_duty_cycle_fault_is_attributed_by_flap_count_test() ->
-    %% rmq0 fault: 3 out of 30 samples spike to ~1.0 (three distinct bursts,
-    %% each preceded by a 0.0 sample so it counts as an upward crossing of the
-    %% extreme threshold). Median stays 0.0 - identical to rmq1/rmq2 - so
-    %% choosing by median picks lexicographically first (rmq0 by luck of ordering,
-    %% but the point is: even if it did not, P1 must still fire on flap
-    %% count). Flap count for rmq0 = 3 >= flap_min(2); others = 0.
+    %% The fault is on rmq2, which does not win the median tie, so choosing the
+    %% candidate by median would name rmq0. Three bursts give rmq2 three crossings.
     ExtremeView = #{
-        rmq1 => #{rmq0 => 1.0, rmq2 => 0.0},
-        rmq2 => #{rmq0 => 1.0, rmq1 => 0.0}
+        rmq0 => #{rmq1 => 0.0, rmq2 => 1.0},
+        rmq1 => #{rmq0 => 0.0, rmq2 => 1.0}
     },
     QuietView = #{
-        rmq1 => #{rmq0 => 0.0, rmq2 => 0.0},
-        rmq2 => #{rmq0 => 0.0, rmq1 => 0.0}
+        rmq0 => #{rmq1 => 0.0, rmq2 => 0.0},
+        rmq1 => #{rmq0 => 0.0, rmq2 => 0.0}
     },
-    %% Interleave so each burst has a crossing: Q E Q E Q E Q ... (last few Q).
     Window =
-        lists:duplicate(1, QuietView) ++ [ExtremeView] ++
-            lists:duplicate(1, QuietView) ++ [ExtremeView] ++
-            lists:duplicate(1, QuietView) ++ [ExtremeView] ++
+        [QuietView, ExtremeView, QuietView, ExtremeView, QuietView, ExtremeView] ++
             lists:duplicate(24, QuietView),
-    ?assertEqual({suspect, rmq0}, maps:get(verdict, aws_node_health:analyze(#{}, Window))).
+    ?assertEqual({suspect, rmq2}, maps:get(verdict, aws_node_health:analyze(#{}, Window))).
 
 %% Regression for the "flap count uses window order" bug: the window is stored
 %% newest-first (push_window/3 prepends), so counting up-crossings in list order
