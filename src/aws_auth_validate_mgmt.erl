@@ -28,7 +28,6 @@
 -ifdef(TEST).
 %% Exposed for unit tests: status_for_category/1 maps a backend error category
 %% to an HTTP status, including the catch-all for an unexpected category;
-%% max_body_size/0 resolves the configured body-size limit against its bounds;
 %% sanitize_log/1 strips control chars from a caller-influenceable audit field;
 %% username/1 extracts the authenticated principal (or the `unknown' fallback);
 %% referenced_arns/2 extracts known ARN reference strings from the request body
@@ -37,7 +36,6 @@
 %% prepare_arn_value/1 validates, caps, and encodes a single ARN value for logging.
 -export([
     status_for_category/1,
-    max_body_size/0,
     sanitize_log/1,
     username/1,
     referenced_arns/2,
@@ -50,8 +48,6 @@
 -include_lib("rabbit_common/include/rabbit.hrl").
 -include("aws.hrl").
 
--define(DEFAULT_MAX_BODY_SIZE, 65_536).
--define(DEFAULT_REQUIRED_USER_TAG, administrator).
 %% Maximum byte length of a single ARN value in the audit log. Real ARNs are
 %% well under this limit; the cap prevents a maliciously large value from
 %% producing an unbounded log line. Values exceeding this are truncated with
@@ -96,10 +92,10 @@ allowed_methods(ReqData, Context) ->
     {[<<"PUT">>, <<"OPTIONS">>], ReqData, Context}.
 
 resource_exists(ReqData, Context) ->
-    {feature_enabled(), ReqData, Context}.
+    {aws_auth_validate_config:enabled(), ReqData, Context}.
 
 is_authorized(ReqData, Context) ->
-    case required_user_tag() of
+    case aws_auth_validate_config:required_user_tag() of
         administrator ->
             rabbit_mgmt_util:is_authorized_admin(ReqData, Context);
         Tag ->
@@ -123,7 +119,7 @@ accept_content(Req0, Context) ->
     %% semaphore worker, so reaching the pipeline below would gen_server:call
     %% a non-existent process and crash (HTTP 500). Short-circuit to 404
     %% instead, matching the documented toggle behaviour.
-    case feature_enabled() of
+    case aws_auth_validate_config:enabled() of
         false ->
             reply_error(404, method_disabled, <<"Validation method disabled">>, Req0, Context);
         true ->
@@ -135,7 +131,7 @@ accept_content(Req0, Context) ->
     end.
 
 with_body(T0, SourceIP, User, Method, Req0, Context) ->
-    MaxBytes = max_body_size(),
+    MaxBytes = aws_auth_validate_config:max_body_size(),
     case read_body(Req0, MaxBytes) of
         {error, body_too_large, Req1} ->
             audit(Method, SourceIP, User, body_too_large, <<"none">>, T0),
@@ -534,22 +530,3 @@ ssl_arn_keys_for_method(<<"tls">>) ->
     [<<"cacertfile_arn">>];
 ssl_arn_keys_for_method(_) ->
     [<<"cacertfile_arn">>, <<"certfile_arn">>, <<"keyfile_arn">>].
-
-%%--------------------------------------------------------------------
-%% Configuration accessors
-%%--------------------------------------------------------------------
-
-feature_enabled() ->
-    application:get_env(aws, auth_validation_enabled, false) =:= true.
-
-max_body_size() ->
-    case application:get_env(aws, auth_validation_max_body_size) of
-        {ok, N} when is_integer(N), N > 0, N =< 1_048_576 -> N;
-        _ -> ?DEFAULT_MAX_BODY_SIZE
-    end.
-
-required_user_tag() ->
-    case application:get_env(aws, auth_validation_required_user_tag) of
-        {ok, Tag} when is_atom(Tag) -> Tag;
-        _ -> ?DEFAULT_REQUIRED_USER_TAG
-    end.

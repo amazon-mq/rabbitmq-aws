@@ -66,8 +66,6 @@
 
 -include_lib("eldap/include/eldap.hrl").
 
--define(DEFAULT_TIMEOUT_MS, 5_000).
-
 %% Default LDAP port when the request omits `port'. Mirrors the broker's
 %% rabbit_auth_backend_ldap default (application env `port', 389 -- the broker
 %% does NOT bump to 636 for TLS), so a config that omits port validates the same
@@ -249,7 +247,7 @@ validate(Body) when is_map(Body) ->
 %% visible only to this request's ARN resolutions and are discarded when the
 %% request ends.
 resolve_request_state(Params) ->
-    case configured_assume_role_arn() of
+    case aws_arn_config:configured_assume_role_arn() of
         none ->
             {error, config_conflict, ?REASON_NO_ASSUME_ROLE};
         RoleArn ->
@@ -258,10 +256,6 @@ resolve_request_state(Params) ->
                 {error, _} -> {error, input_invalid, ?REASON_ASSUME_ROLE}
             end
     end.
-
-%% The operator-configured boot-time assume role (shared helper).
-configured_assume_role_arn() ->
-    aws_auth_validate_ssl:configured_assume_role_arn().
 
 %%--------------------------------------------------------------------
 %% Input parsing
@@ -282,7 +276,7 @@ parse_input(Body) ->
         fun parse_username/2,
         fun parse_queries/2
     ],
-    parse_input(Steps, Body, #{timeout => connection_timeout_ms()}).
+    parse_input(Steps, Body, #{timeout => aws_auth_validate_config:connection_timeout_ms()}).
 
 parse_input([], _Body, Acc) ->
     {ok, Acc};
@@ -1179,9 +1173,6 @@ build_tls_opts(true, SslOpts) ->
 resolve_arn(Arn, State) when is_binary(Arn) ->
     aws_auth_validate_ssl:resolve_arn(Arn, State).
 
-connection_timeout_ms() ->
-    aws_auth_validate_ssl:connection_timeout_ms(#{default => ?DEFAULT_TIMEOUT_MS, max => 60_000}).
-
 %% Server-side LDAP search time limit, in whole seconds, for the post-bind
 %% probes (dn_lookup, principal resolution, membership/existence). This is the
 %% protocol-level timeLimit, which is server-COOPERATIVE: a compliant server
@@ -1191,4 +1182,4 @@ connection_timeout_ms() ->
 %% config (ms -> s, rounded up, floored at 1s) so it tracks the operator's
 %% configured budget.
 search_time_limit_seconds() ->
-    max(1, (connection_timeout_ms() + 999) div 1000).
+    max(1, (aws_auth_validate_config:connection_timeout_ms() + 999) div 1000).

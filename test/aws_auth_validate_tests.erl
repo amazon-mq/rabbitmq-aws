@@ -199,35 +199,35 @@ max_body_size_bound_test_() ->
         fun(_) -> application:unset_env(aws, auth_validation_max_body_size) end, [
             fun() ->
                 application:set_env(aws, auth_validation_max_body_size, 4096),
-                ?assertEqual(4096, aws_auth_validate_mgmt:max_body_size())
+                ?assertEqual(4096, aws_auth_validate_config:max_body_size())
             end,
             %% The ceiling itself is accepted.
             fun() ->
                 application:set_env(aws, auth_validation_max_body_size, 1_048_576),
-                ?assertEqual(1_048_576, aws_auth_validate_mgmt:max_body_size())
+                ?assertEqual(1_048_576, aws_auth_validate_config:max_body_size())
             end,
             %% One byte over the ceiling falls back to the default.
             fun() ->
                 application:set_env(aws, auth_validation_max_body_size, 1_048_577),
-                ?assertEqual(65_536, aws_auth_validate_mgmt:max_body_size())
+                ?assertEqual(65_536, aws_auth_validate_config:max_body_size())
             end,
             %% The old 10 MB ceiling is now out of range and falls back.
             fun() ->
                 application:set_env(aws, auth_validation_max_body_size, 10_000_000),
-                ?assertEqual(65_536, aws_auth_validate_mgmt:max_body_size())
+                ?assertEqual(65_536, aws_auth_validate_config:max_body_size())
             end,
             %% Non-positive and non-integer values fall back too.
             fun() ->
                 application:set_env(aws, auth_validation_max_body_size, 0),
-                ?assertEqual(65_536, aws_auth_validate_mgmt:max_body_size())
+                ?assertEqual(65_536, aws_auth_validate_config:max_body_size())
             end,
             fun() ->
                 application:set_env(aws, auth_validation_max_body_size, not_an_integer),
-                ?assertEqual(65_536, aws_auth_validate_mgmt:max_body_size())
+                ?assertEqual(65_536, aws_auth_validate_config:max_body_size())
             end,
             %% Unset reads as the default.
             fun() ->
-                ?assertEqual(65_536, aws_auth_validate_mgmt:max_body_size())
+                ?assertEqual(65_536, aws_auth_validate_config:max_body_size())
             end
         ]}.
 

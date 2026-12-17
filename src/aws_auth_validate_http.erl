@@ -83,10 +83,6 @@
 ]).
 -endif.
 
-%% Default per-request timeout (ms) when auth_validation_connection_timeout_ms
-%% is unset. Matches the LDAP backend's default.
--define(DEFAULT_TIMEOUT_MS, 5_000).
-
 %% Ephemeral httpc profile-name prefix for this backend's pool (shared pool
 %% machinery in aws_auth_validate_httpc). Disjoint from the oauth prefix so the
 %% two backends' pools never collide.
@@ -349,7 +345,7 @@ parse_input(Body) ->
         %% before any ARN resolution or outbound request. See guard_urls/2.
         fun guard_urls/2
     ],
-    parse_input(Steps, Body, #{timeout => connection_timeout_ms()}).
+    parse_input(Steps, Body, #{timeout => aws_auth_validate_config:connection_timeout_ms()}).
 
 parse_input([], _Body, Acc) ->
     {ok, Acc};
@@ -851,6 +847,3 @@ build_client_ssl_opts(#{ssl_options := Map} = Params) ->
             HostnameCheck = aws_auth_validate_ssl:hostname_check_mode(Map),
             aws_auth_validate_ssl:apply_verify_default(Opts, VerifyExplicit, HostnameCheck)
     end.
-
-connection_timeout_ms() ->
-    aws_auth_validate_ssl:connection_timeout_ms(#{default => ?DEFAULT_TIMEOUT_MS, max => 60_000}).

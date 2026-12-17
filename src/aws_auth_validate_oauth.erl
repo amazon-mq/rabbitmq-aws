@@ -128,10 +128,6 @@
     <<"PS512">>
 ]).
 
-%% Default per-request timeout (ms) when auth_validation_connection_timeout_ms
-%% is unset. Matches the LDAP/HTTP backends' default.
--define(DEFAULT_TIMEOUT_MS, 5_000).
-
 %% ssl_options surface, identical to the HTTP backend's (auth_oauth2.ssl_options.*
 %% has the same shape as auth_http.ssl_options.*).
 -define(SSL_OPTION_KEYS, [
@@ -388,7 +384,7 @@ parse_input(Body) ->
         %% before any ARN resolution or outbound request.
         fun guard_urls/2
     ],
-    parse_input(Steps, Body, #{timeout => connection_timeout_ms()}).
+    parse_input(Steps, Body, #{timeout => aws_auth_validate_config:connection_timeout_ms()}).
 
 parse_input([], _Body, Acc) ->
     {ok, Acc};
@@ -1195,6 +1191,3 @@ build_client_ssl_opts(#{ssl_options := Map} = Params) ->
             HostnameCheck = aws_auth_validate_ssl:hostname_check_mode(Map),
             aws_auth_validate_ssl:apply_verify_default(Opts, VerifyExplicit, HostnameCheck)
     end.
-
-connection_timeout_ms() ->
-    aws_auth_validate_ssl:connection_timeout_ms(#{default => ?DEFAULT_TIMEOUT_MS, max => 60_000}).

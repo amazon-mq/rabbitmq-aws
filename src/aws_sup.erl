@@ -44,15 +44,12 @@ init([]) ->
 %%--------------------------------------------------------------------
 
 auth_validation_children() ->
-    case auth_validation_enabled() of
+    case aws_auth_validate_config:enabled() of
         true ->
             [semaphore_spec()];
         _ ->
             []
     end.
-
-auth_validation_enabled() ->
-    application:get_env(aws, auth_validation_enabled, false) =:= true.
 
 %% Register each feature's Prometheus collector when that feature is enabled,
 %% symmetric with deregister_collectors/0. A collector has no process (it is a
@@ -61,7 +58,7 @@ auth_validation_enabled() ->
 %% pulls in prometheus), so a failure here is a real fault and must surface
 %% rather than be swallowed.
 register_collectors() ->
-    maybe_register(auth_validation_enabled(), aws_auth_validate_metrics),
+    maybe_register(aws_auth_validate_config:enabled(), aws_auth_validate_metrics),
     maybe_register(aws_node_health_config:enabled(), aws_node_health_metrics).
 
 maybe_register(true, Mod) -> Mod:register();
@@ -106,7 +103,7 @@ semaphore_spec() ->
     }.
 
 semaphore_config() ->
-    #{max => aws_app_env:get_int_env(aws, auth_validation_max_concurrent, 5, 100)}.
+    #{max => aws_auth_validate_config:max_concurrent()}.
 
 %%--------------------------------------------------------------------
 %% Node-health feature: like auth validation, workers start only when the
