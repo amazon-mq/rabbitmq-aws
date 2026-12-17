@@ -15,6 +15,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check copyright headers
+        run: |
+          expected='%% Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+          %% SPDX-License-Identifier: Apache-2.0'
+          status=0
+          # config_schema_SUITE.erl comes from RabbitMQ under the MPL 2.0.
+          for f in $(git ls-files 'src/*.erl' 'src/*.hrl' 'src/*.xrl' 'include/*.hrl' 'test/*.erl' 'test/*.hrl' ':!test/config_schema_SUITE.erl'); do
+            if [ "$(head -n 2 "$f")" != "$expected" ]; then
+              echo "::error file=$f,line=1::missing the Amazon copyright header"
+              status=1
+            fi
+          done
+          exit $status
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: 26
