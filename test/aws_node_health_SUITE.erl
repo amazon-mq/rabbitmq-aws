@@ -18,10 +18,11 @@
 %% other suite here does, and real per-node faults are not reproducible in CT),
 %% the verdict paths are driven deterministically by casting synthetic peer
 %% rows into the running worker and calling refresh/0. The feature is booted
-%% with window = 1, stale_ticks = 1, confirm_ticks = 1, clear_ticks = 1 and a
-%% very long interval so a single injected snapshot decides the verdict, only
-%% freshly-cast rows survive into each cycle (keeping test cases isolated), and
-%% the periodic timer never interferes.
+%% with window = 1, confirm_ticks = 1 and clear_ticks = 1 so a single injected
+%% snapshot decides the verdict. `stale_ticks` is 3 so one periodic tick between
+%% the casts and the checked refresh/0 cannot prune the injected rows, even in
+%% a case that runs an extra cycle itself, and each case starts with four
+%% cycles that prune the rows of the case before.
 -module(aws_node_health_SUITE).
 
 -include_lib("common_test/include/ct.hrl").
@@ -71,14 +72,11 @@ end_per_suite(Config) ->
 init_per_group(feature_enabled, Config) ->
     setup_broker(Config, [
         {node_health_enabled, true},
-        %% One snapshot decides; only just-cast rows survive a cycle; the
-        %% published flags flip on a single confirming/clearing cycle; the
-        %% periodic timer effectively never fires during the suite.
         {node_health_window, 1},
-        {node_health_stale_ticks, 1},
+        {node_health_stale_ticks, 3},
         {node_health_confirm_ticks, 1},
         {node_health_clear_ticks, 1},
-        {node_health_interval_ms, 3600000}
+        {node_health_interval_ms, 60000}
     ]);
 init_per_group(feature_disabled, Config) ->
     setup_broker(Config, [{node_health_enabled, false}]).
@@ -91,6 +89,10 @@ end_per_group(_Group, Config) ->
 
 init_per_testcase(TC, Config) ->
     rabbit_ct_helpers:testcase_started(Config, TC),
+    case rpc(Config, erlang, whereis, [aws_node_health_worker]) of
+        undefined -> ok;
+        _ -> [refresh(Config) || _ <- lists:seq(1, 4)]
+    end,
     Config.
 
 end_per_testcase(TC, Config) ->
@@ -125,6 +127,9 @@ baseline_clean(Config) ->
 injected_suspect_via_p2(Config) ->
     cast_row(Config, ?OBS_A, #{?OBS_B => 0.0, ?FAULTY => 1.0}),
     cast_row(Config, ?OBS_B, #{?OBS_A => 0.0, ?FAULTY => 1.0}),
+    %% A cycle between the casts and the checked `refresh/0` must not prune
+    %% the rows.
+    _ = refresh(Config),
     #{verdict := Verdict, scores := Scores} = refresh(Config),
     ?assertEqual({suspect, ?FAULTY}, Verdict),
     ?assertEqual(1, maps:get(suspected, maps:get(?FAULTY, Scores))).
