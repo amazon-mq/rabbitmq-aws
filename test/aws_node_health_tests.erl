@@ -133,6 +133,21 @@ uniform_loss_then_fault_replay_test() ->
         replay(aws_node_health_fixtures:run3(), 3)
     ).
 
+%% P2 needs `extreme_frac` of the window at or above `extreme`.
+p2_extreme_fraction_boundary_test() ->
+    Snapshot = fun(P) ->
+        #{
+            rmq0 => #{rmq1 => 0.0, rmq2 => 0.0},
+            rmq1 => #{rmq0 => P, rmq2 => 0.0},
+            rmq2 => #{rmq0 => P, rmq1 => 0.0}
+        }
+    end,
+    W = fun(High) ->
+        lists:duplicate(High, Snapshot(0.92)) ++ lists:duplicate(30 - High, Snapshot(0.6))
+    end,
+    ?assertEqual(?RMQ0, maps:get(verdict, aws_node_health:analyze(#{}, W(24)))),
+    ?assertEqual(clean, maps:get(verdict, aws_node_health:analyze(#{}, W(23)))).
+
 %% Score-shape checks: the boolean and confidence must agree with the verdict.
 
 attributed_node_scores_are_consistent_test() ->
@@ -152,21 +167,6 @@ attributed_node_scores_are_consistent_test() ->
     ?assertEqual(0, S1),
     ?assertEqual(0, S2),
     ?assert(C0 > 0.0).
-
-%% P2 needs `extreme_frac` of the window at or above `extreme`.
-p2_extreme_fraction_boundary_test() ->
-    Snapshot = fun(P) ->
-        #{
-            rmq0 => #{rmq1 => 0.0, rmq2 => 0.0},
-            rmq1 => #{rmq0 => P, rmq2 => 0.0},
-            rmq2 => #{rmq0 => P, rmq1 => 0.0}
-        }
-    end,
-    W = fun(High) ->
-        lists:duplicate(High, Snapshot(0.92)) ++ lists:duplicate(30 - High, Snapshot(0.6))
-    end,
-    ?assertEqual(?RMQ0, maps:get(verdict, aws_node_health:analyze(#{}, W(24)))),
-    ?assertEqual(clean, maps:get(verdict, aws_node_health:analyze(#{}, W(23)))).
 
 cluster_wide_suspects_no_node_test() ->
     A = #{
