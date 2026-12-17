@@ -115,3 +115,34 @@ deregister_collectors_removes_node_health_collector_test() ->
     after
         catch aws_node_health_metrics:deregister()
     end.
+
+%% A reply the sample builders can't read emits no families instead of failing
+%% the whole scrape.
+collect_mf_is_noop_on_a_malformed_report_test_() ->
+    [
+        ?_test(collect_with_report({#{}, #{verdict => clean, scores => Scores}}))
+     || Scores <- [#{rmq1 => #{confidence => 0.0}}, #{rmq1 => not_a_map}]
+    ].
+
+collect_with_report(Reply) ->
+    Worker = spawn(fun Loop() ->
+        receive
+            {'$gen_call', From, report} ->
+                gen_server:reply(From, Reply),
+                Loop();
+            stop ->
+                ok
+        end
+    end),
+    true = register(aws_node_health_worker, Worker),
+    try
+        Self = self(),
+        ?assertEqual(
+            ok,
+            aws_node_health_metrics:collect_mf(default, fun(MF) -> Self ! {mf, MF} end)
+        ),
+        ?assertEqual([], drain_mfs([]))
+    after
+        unregister(aws_node_health_worker),
+        Worker ! stop
+    end.
