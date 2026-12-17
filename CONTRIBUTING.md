@@ -40,6 +40,8 @@ To format your code before submitting:
 path/to/erlfmt/_build/release/bin/erlfmt -w
 ```
 
+A commit that only reformats, once it's on `main`, gets its full SHA added to `.git-blame-ignore-revs`, so that blame skips it. GitHub's blame view reads the file. For local `git blame`, run `git config blame.ignoreRevsFile .git-blame-ignore-revs` once.
+
 
 ## Reporting Bugs/Feature Requests
 

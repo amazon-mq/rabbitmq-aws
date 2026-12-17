@@ -1,0 +1,11 @@
+# Commits that only reformat. GitHub's blame view skips them; for local
+# `git blame`, run `git config blame.ignoreRevsFile .git-blame-ignore-revs`.
+
+# #239: one line per paragraph, `-` bullets, no full stops on list items
+648eef285ed30691c2d9890fad3c44ce32b149c3
+0a83caf635ac1a4e9a6366c19c5fc690a102e84a
+
+# erlfmt
+80d54a5a235c547d9c443068d1cbebe6080d8342
+71a3b819070fe5e10be243be920182406220e159
+3271918fce3119c9d4e4edf52498c86cc380d003
