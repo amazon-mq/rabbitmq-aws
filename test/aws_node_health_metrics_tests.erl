@@ -61,7 +61,7 @@ samples_exclude_self_test() ->
 worker_config(SampleFun) ->
     #{
         self_node => rmq0,
-        peers_fun => fun() -> [] end,
+        peers_fun => fun() -> [rmq1, rmq2] end,
         sample_fun => SampleFun,
         window_max => 30,
         stale_ticks => 100,

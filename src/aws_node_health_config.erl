@@ -63,7 +63,8 @@ interval_ms() ->
 window() ->
     get_int(node_health_window, ?DEFAULT_WINDOW, ?MAX_WINDOW).
 
-%% Drop a peer's row if it has not refreshed within this many ticks.
+%% Drop a row, this node's own included, that has not refreshed within this many
+%% ticks.
 -spec stale_ticks() -> pos_integer().
 stale_ticks() ->
     get_int(node_health_stale_ticks, ?DEFAULT_STALE_TICKS, ?MAX_STALE_TICKS).
