@@ -490,8 +490,6 @@ strip_ticks(Rows) ->
 %% with every instance replacement (the ip-A-B-C-D hostname is derived from the
 %% private IP), so the persistent state.rows map would otherwise accumulate a
 %% row for every distinct node name ever observed over the broker's lifetime.
-%% assemble_snapshot/3 only filters into a transient per-tick map; use this to
-%% write the same filter back through to state.
 -spec prune_stale_rows(rows(), integer(), non_neg_integer()) -> rows().
 prune_stale_rows(Rows, Tick, StaleTicks) ->
     maps:filter(

@@ -31,8 +31,6 @@ strip_ticks_yields_observer_views_test() ->
     ?assertEqual(#{rmq0 => 1.0, rmq2 => 0.0}, maps:get(rmq1, Snapshot)).
 
 prune_stale_rows_drops_stale_entries_test() ->
-    %% Same input assemble_snapshot uses, but here we assert the persistent
-    %% rows map is filtered in place (memory hygiene, not just per-tick view).
     Rows = #{
         rmq0 => {10, #{rmq1 => 0.0, rmq2 => 0.0}},
         rmq1 => {10, #{rmq0 => 1.0, rmq2 => 0.0}},
