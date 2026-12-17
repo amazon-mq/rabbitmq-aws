@@ -54,7 +54,8 @@ groups() ->
             baseline_clean,
             injected_suspect_via_p2,
             injected_cluster_wide,
-            renamed_families_render
+            renamed_families_render,
+            worker_crash_loop_leaves_aws_sup_running
         ]},
         {feature_disabled, [], [
             disabled_no_worker_no_metrics
@@ -164,6 +165,36 @@ renamed_families_render(Config) ->
             <<"rabbitmq_cluster_congested">>
         ]
     ].
+
+%% A crash-looping worker takes only node health offline, and node health comes
+%% back after the restart delay.
+worker_crash_loop_leaves_aws_sup_running(Config) ->
+    AwsSup = rpc(Config, erlang, whereis, [aws_sup]),
+    ?assert(is_pid(AwsSup)),
+    kill_worker_for(Config, 10_000),
+    ?assertEqual(AwsSup, rpc(Config, erlang, whereis, [aws_sup])),
+    ?assert(wait_for_worker(Config, 30_000)).
+
+kill_worker_for(Config, Ms) when Ms > 0 ->
+    case rpc(Config, erlang, whereis, [aws_node_health_worker]) of
+        Pid when is_pid(Pid) -> rpc(Config, erlang, exit, [Pid, kill]);
+        undefined -> ok
+    end,
+    timer:sleep(200),
+    kill_worker_for(Config, Ms - 200);
+kill_worker_for(_Config, _Ms) ->
+    ok.
+
+wait_for_worker(Config, Ms) when Ms > 0 ->
+    case rpc(Config, erlang, whereis, [aws_node_health_worker]) of
+        Pid when is_pid(Pid) ->
+            true;
+        undefined ->
+            timer:sleep(100),
+            wait_for_worker(Config, Ms - 100)
+    end;
+wait_for_worker(_Config, _Ms) ->
+    false.
 
 %%====================================================================
 %% feature_disabled

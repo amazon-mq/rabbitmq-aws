@@ -20,9 +20,8 @@ init([]) ->
     %% Tolerate a few transient child crashes before giving up. Each feature
     %% is scoped so it consumes its own restart budget rather than the
     %% top-level's: the auth_validation semaphore runs directly under this
-    %% supervisor, while node_health runs under its own aws_node_health_sup
-    %% (see node_health_children/0). A crash-looping feature therefore takes
-    %% only itself offline, not the plugin's other features.
+    %% supervisor, while node_health runs under aws_node_health_sup_sup (see
+    %% node_health_children/0), which restarts it after a growing delay.
     SupFlags = #{
         strategy => one_for_one,
         intensity => 5,
@@ -115,20 +114,17 @@ semaphore_config() ->
 node_health_children() ->
     case aws_node_health_config:enabled() of
         true ->
-            [node_health_sup_spec()];
+            [node_health_sup_sup_spec()];
         false ->
             []
     end.
 
-%% The worker lives under its own supervisor (aws_node_health_sup) so that a
-%% crash-looping worker consumes only its own restart budget and cannot cascade
-%% a top-level restart that would also take down auth_validation.
-node_health_sup_spec() ->
+node_health_sup_sup_spec() ->
     #{
-        id => aws_node_health_sup,
-        start => {aws_node_health_sup, start_link, []},
+        id => aws_node_health_sup_sup,
+        start => {aws_node_health_sup_sup, start_link, []},
         restart => permanent,
         shutdown => infinity,
         type => supervisor,
-        modules => [aws_node_health_sup]
+        modules => [aws_node_health_sup_sup]
     }.
