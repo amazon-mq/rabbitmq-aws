@@ -6,7 +6,7 @@ This repository is `amazon-mq/rabbitmq-aws`, a RabbitMQ plugin. It's usually che
 
 - `README.md`: what the plugin does and how it's configured
 - `CODEBASE_SUMMARY.md`: the modules and how they fit together
-- `AGENTS-aws_lib.md` and `README-aws_lib.md`: the `aws_lib` AWS client, which is meant to stay a standalone library with no dependency on the rest of the plugin
+- `AGENTS-aws_lib.md` and `README-aws_lib.md`: the `aws_lib` AWS client, which depends on the rest of the plugin only through `include/aws.hrl`, `aws_log` and the `aws_prefer_imdsv2` key in the `aws` application environment
 - `AUTH_VALIDATION.md`: the auth configuration validation endpoint
 - `NODE_HEALTH.md` and `NODE_HEALTH_TESTING.md`: node health detection
 
@@ -29,7 +29,7 @@ CI builds and tests against RabbitMQ `v3.13.7`, `v4.2.x`, `v4.3.x`, `v4.4.x` and
 
 ## Code conventions
 
-- Every source file under `src/`, `include/` and `test/` starts with the Amazon copyright header, and CI checks it. `test/config_schema_SUITE.erl` is the only exception, because it comes from RabbitMQ under the MPL 2.0
+- Every `.erl` and `.hrl` file under `src/`, `include/` and `test/`, and every `.xrl` file under `src/`, starts with the Amazon copyright header, and CI checks it. `test/config_schema_SUITE.erl` is the only exception, because it comes from RabbitMQ under the MPL 2.0
 - Log through the `?AWS_LOG_*` macros in `include/aws.hrl`, which set the `[rabbitmq, aws]` logger domain. Use `~ts` for strings and `~tp` for terms
 - Never log a credential, a resolved ARN value, a secret or a raw request body
 - Keep binaries, byte lists and code point lists apart. `binary_to_list/1` gives UTF-8 bytes, while `os:getenv/1` and `unicode:characters_to_list/1` give code points. Pass the `unicode` option to `re` when the subject can hold non-ASCII text

@@ -29,7 +29,7 @@ The plugin resolves AWS credentials using one of the following methods:
 
 - **Assume Role** - If `aws.arns.assume_role_arn` is configured, assumes the specified IAM role before resolving ARNs
 
-- **Environment Credentials** - If assume role is not configured, uses default AWS credential chain (EC2 IMDSv2, environment variables, credential files)
+- **Environment Credentials** - If assume role is not configured, uses default AWS credential chain (environment variables, then the config file, then the credentials file, then the EC2 instance metadata service, IMDSv2 preferred)
 
 ### New Configuration Keys
 

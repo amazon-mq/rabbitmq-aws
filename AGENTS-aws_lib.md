@@ -8,7 +8,7 @@ Originally forked from [gmr/httpc-aws](https://github.com/gmr/httpc-aws).
 
 aws_lib exists to be vendored **inside the RabbitMQ broker** to back Amazon MQ plugins that touch a handful of services (S3, STS, ACM-PCA, Secrets Manager, EC2). It is deliberately **not** a general-purpose AWS SDK.
 
-**Hard constraint:** the dependency footprint must stay minimal. It uses `gun` for HTTP and `rabbit_json` from `rabbit_common` for JSON, both already in the broker, so aws_lib adds zero new vendored dependencies to the broker. This is the dominant design constraint - it is the reason aws_lib exists rather than using [aws-erlang](https://github.com/aws-beam/aws-erlang) or [erlcloud](https://github.com/erlcloud/erlcloud), both of which are excellent but carry dependency footprints that cannot go inside the broker.
+**Hard constraint:** the dependency footprint must stay minimal. It uses `gun` for HTTP and `rabbit_json` from `rabbit_common` for JSON, both already in the broker, so aws_lib adds zero new vendored dependencies to the broker. Within the plugin it uses only `include/aws.hrl` for the logging macros, `aws_log:format_term/1`, and the `aws_prefer_imdsv2` key in the `aws` application environment. This is the dominant design constraint - it is the reason aws_lib exists rather than using [aws-erlang](https://github.com/aws-beam/aws-erlang) or [erlcloud](https://github.com/erlcloud/erlcloud), both of which are excellent but carry dependency footprints that cannot go inside the broker.
 
 **Evaluating feature requests:** the test is "does the thing aws_lib exists to do need it?" - not "does erlcloud / aws-erlang have it?" Those libraries are useful references for finding bugs and validating approaches, but feature parity with them is explicitly a non-goal. Reaching for parity turns a focused core into a second-rate SDK and inflates the dependency surface that aws_lib was created to avoid.
 
@@ -40,7 +40,7 @@ Checked in order by `aws_lib_config:credentials/1`:
 
 ### HTTP Client
 
-Uses Gun (HTTP/1.1 and HTTP/2). `aws_lib_httpc` owns the request lifecycle. By default each request opens a connection, sends the request and closes the connection. After `aws_lib:enable_connection_reuse/1`, requests to the same host and port share one connection held in `aws_state()` until `aws_lib:close_reuse_connection/1`.
+Uses Gun (HTTP/1.1 and HTTP/2). `aws_lib_httpc` owns the request lifecycle. `get/3,4,5`, `post/5,6`, `put/5,6` and `request/6,7,8` open a connection, send the request and close the connection. `api_get_request/3` and `api_post_request/5` keep one connection across their retries, and open a new one only after a transport error. After `aws_lib:enable_connection_reuse/1`, those two functions also share one connection to the same host and port across calls, held in `aws_state()` until `aws_lib:close_reuse_connection/1`. The other request functions never reuse a connection.
 
 ### Retry Logic
 
@@ -50,7 +50,7 @@ Uses Gun (HTTP/1.1 and HTTP/2). `aws_lib_httpc` owns the request lifecycle. By d
 
 | Module | Purpose |
 |--------|---------|
-| `aws_lib` | Main API: state management, request lifecycle, retries, EBS volume discovery |
+| `aws_lib` | Main API: state management, signing and dispatch, retry policy (backoff and credential re-validation), EBS volume discovery |
 | `aws_lib_config` | Credential/region loading from env, files, and IMDS; INI parsing; IMDSv2 token management |
 | `aws_lib_sign` | AWS Signature Version 4: canonical request, signing key derivation, authorization header |
 | `aws_lib_ops` | Higher-level EC2 operations: create/delete EBS snapshots |

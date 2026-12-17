@@ -9,7 +9,7 @@ How the node-health detector is tested, at two levels: automated suites that pin
 - `test/aws_node_health_worker_tests.erl`, `test/aws_node_health_metrics_tests.erl`, `test/aws_node_health_config_tests.erl` (eunit) - row validation and stale-row pruning, the collector's sample builders, and the config reads and bounds
 - `test/aws_node_health_SUITE.erl` (Common Test) - boots a real broker, lets `aws_sup` start the worker and register the collector from config, and drives the verdict paths by injecting synthetic peer rows through the worker's public API, then reads the `rabbitmq_aws_node_health_*` families through the real Prometheus text format
 
-Run them per `CONTRIBUTING.md`, for example `make eunit` for the unit and property suites, or `make ct-aws_node_health_SUITE` for the integration suite.
+Run them as described in `AGENTS.md`, for example `make eunit` for the unit suites, `make ct-prop_aws_node_health` for the property suite, or `make ct-aws_node_health` for the integration suite.
 
 ## In-vivo validation
 

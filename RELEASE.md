@@ -4,7 +4,7 @@
 
 User-visible behavior changes (changed limits, compatibility impact, anything an operator has to act on) live in `docs/release-notes/X.Y.Z.md`. A pull request that makes such a change adds its note to that file in the same commit as the change, and carries the `release-notes` label.
 
-Nothing enforces the pairing. Before cutting a release, list the labelled pull requests and check each one against the file, then commit any note that is missing:
+Nothing enforces the pairing. Before cutting a release, list the labelled pull requests and check each one against the file, then commit any note that is missing. If the release has no user-visible changes, commit `docs/release-notes/X.Y.Z.md` with the single line `No user-visible changes.`, because `gh release create` below needs the file:
 
 ```
 gh pr list --repo amazon-mq/rabbitmq-aws --state merged --search 'milestone:X.Y.Z label:release-notes' --json number,title,url

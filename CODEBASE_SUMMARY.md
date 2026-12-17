@@ -39,21 +39,21 @@ The plugin uses RabbitMQ's boot step mechanism to execute before networking star
 **Key Functions:**
 - `process_arns/0` - Entry point called during boot step
 - `maybe_assume_role/1` - Handles optional IAM role assumption
-- `run_arn_handlers/1` - Iterates through configured ARNs and resolves them
+- `run_arn_handlers/2` - Iterates through configured ARNs and resolves them
 
 **Flow:**
 1. Check for `aws.arn_config` in application environment
 2. Optionally assume IAM role if `assume_role_arn` is configured
 3. Resolve each ARN using appropriate AWS service
 4. Invoke handler modules to update application configuration
-5. Reset credentials if role was assumed
+5. Close the reused connection and discard the `aws_lib` state, including any assumed-role credentials
 
 #### `aws_arn_util.erl`
 **Purpose:** ARN parsing and resolution routing
 
 **Key Functions:**
 - `parse_arn/1` - Parses ARN string into structured map
-- `resolve_arn/1` - Routes to appropriate AWS service based on ARN
+- `resolve_arn/2` - Routes to appropriate AWS service based on ARN
 
 **Supported ARN Formats:**
 - `arn:aws:s3:::bucket/key` - S3 objects
@@ -337,13 +337,12 @@ application:set_env()
 **Key Targets:**
 - `make` - Build plugin
 - `make tests` - Run all tests
-- `make dialyzer` - Type checking
+- `make dialyze` - Type checking
 
 **Project Metadata:**
 - Project name: `aws`
 - Module: `aws_app`
 - Registered process: `aws_sup`
-- Version: 0.2.0
 
 ## CI/CD
 
@@ -363,7 +362,7 @@ application:set_env()
 
 1. **No Disk Persistence**: Secrets never touch the filesystem
 2. **Memory-Only Processing**: PEM to DER conversion happens in memory
-3. **Credential Cleanup**: Temporary credentials are reset after use
+3. **Credential Cleanup**: Assumed-role credentials live only in an `aws_lib` state that is discarded when its work finishes: once at boot after ARN resolution, and per request in the auth validation endpoint when a request resolves an ARN
 4. **No Encrypted PEM Support**: Encrypted private keys are not supported (design choice)
 5. **IAM Role Assumption**: Supports cross-account access patterns
 6. **IMDSv2 Preference**: Defaults to more secure EC2 metadata service version
@@ -406,7 +405,7 @@ To support a new AWS service:
 
 1. Create service module (e.g., `aws_newservice.erl`)
 2. Implement `fetch_*/N` function
-3. Add service detection in `aws_arn_util:resolve_arn/1`
+3. Add service detection in `aws_arn_util:resolve_arn/2`
 4. Update documentation
 
 ### Adding New Configuration Keys
@@ -443,7 +442,7 @@ Based on the codebase structure, potential enhancements could include:
 1. Clone into RabbitMQ server deps directory
 2. Run `make` to build
 3. Run `make tests` to test
-4. Use `make dialyzer` for type checking
+4. Use `make dialyze` for type checking
 
 ### Testing with RabbitMQ
 The plugin integrates with RabbitMQ's test infrastructure and requires a full RabbitMQ server build for integration testing.
@@ -457,7 +456,6 @@ The plugin integrates with RabbitMQ's test infrastructure and requires a full Ra
 ## Documentation
 
 - **README.md** - User-facing documentation
-- **API.md** - HTTP API documentation
 - **CONTRIBUTING.md** - Contribution guidelines
 - **RELEASE.md** - Release process
 - **CHANGELOG.md** - Version history
