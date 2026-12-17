@@ -48,6 +48,7 @@ groups() ->
             jwks_empty_keys_returns_auth_failed,
             jwks_non_jwks_body_returns_auth_failed,
             jwks_non_200_returns_auth_failed,
+            jwks_oversized_returns_auth_failed,
             discovery_missing_jwks_uri_returns_auth_failed,
             unreachable_port_returns_connection_failed,
             self_signed_verify_peer_returns_tls_failed,
@@ -333,6 +334,14 @@ start_ca_signed_stub(PrivDir) ->
 %% inets httpd callback: respond purely from the request path. The backend does
 %% NOT append a query string, so match on the raw path.
 %%
+jwks_oversized_returns_auth_failed(Config) ->
+    Url = self_url(Config, "/jwks-oversized"),
+    Body = #{
+        <<"jwks_uri">> => Url,
+        <<"ssl_options">> => #{<<"verify">> => <<"verify_none">>}
+    },
+    ?assertMatch({error, auth_failed, _}, validate(Body)).
+
 %% The OIDC discovery document's jwks_uri must point back at THIS listener, whose
 %% port is dynamic ({port, 0}); we read the bound port from the server config_db
 %% (httpd_util:lookup/2) so the doc is self-consistent regardless of port.
@@ -372,6 +381,10 @@ do(Info) ->
                     <<"keys">> => [#{<<"kty">> => <<"RSA">>, <<"kid">> => <<"k1">>}]
                 }),
                 {200, Jwks, "application/json"};
+            "/jwks-oversized" ->
+                Key = #{<<"kty">> => <<"RSA">>, <<"kid">> => <<"k1">>},
+                {200, rabbit_json:encode(#{<<"keys">> => lists:duplicate(50_000, Key)}),
+                    "application/json"};
             "/jwks-empty" ->
                 {200, rabbit_json:encode(#{<<"keys">> => []}), "application/json"};
             "/jwks-notjwks" ->
