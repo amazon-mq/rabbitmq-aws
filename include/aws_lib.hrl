@@ -63,11 +63,6 @@
 -define(BACKOFF_CAP_MILLIS, 10000).
 -define(MAX_RETRIES, 5).
 
--define(AWS_CREDENTIALS_TABLE, aws_credentials).
-
-%% TODO LRB
-%% -define(AWS_CONFIG_TABLE, aws_config).
-
 -type access_key() :: nonempty_string().
 -type secret_access_key() :: nonempty_string().
 -type expiration() :: calendar:datetime() | undefined.

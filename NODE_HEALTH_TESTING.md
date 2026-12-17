@@ -4,12 +4,12 @@ How the node-health detector is tested, at two levels: automated suites that pin
 
 ## Automated tests
 
-- `test/aws_node_health_tests.erl` (eunit) - the pure scorer against captured probability fixtures and synthetic windows: every path (P1, P2, P3), the cluster-wide guard, hysteresis, the sub-three-node guard, and the continuous-loss onset-to-sustained hand-off. Each hand-off case asserts the path-specific confidence value (P2's extreme fraction, P1's flap ratio), which fingerprints the attributing path through the public result even though `analyze/2` does not return it.
-- `test/prop_aws_node_health_SUITE.erl` (property-based) - invariants over randomly generated matrices: the scorer never crashes, verdict and scores never disagree, a symmetric matrix is never attributed, and below three nodes the verdict is `clean`.
-- `test/aws_node_health_worker_tests.erl`, `test/aws_node_health_metrics_tests.erl`, `test/aws_node_health_config_tests.erl` (eunit) - row validation and stale-row pruning, the collector's sample builders, and the config reads and bounds.
-- `test/aws_node_health_SUITE.erl` (Common Test) - boots a real broker, lets `aws_sup` start the worker and register the collector from config, and drives the verdict paths by injecting synthetic peer rows through the worker's public API, then reads the `rabbitmq_aws_node_health_*` families through the real Prometheus text format.
+- `test/aws_node_health_tests.erl` (eunit) - the pure scorer against captured probability fixtures and synthetic windows: every path (P1, P2, P3), the cluster-wide guard, hysteresis, the sub-three-node guard, and the continuous-loss onset-to-sustained hand-off. Each hand-off case asserts the path-specific confidence value (P2's extreme fraction, P1's flap ratio), which fingerprints the attributing path through the public result even though `analyze/2` does not return it
+- `test/prop_aws_node_health_SUITE.erl` (property-based) - invariants over randomly generated matrices: the scorer never crashes, verdict and scores never disagree, a symmetric matrix is never attributed, and below three nodes the verdict is `clean`
+- `test/aws_node_health_worker_tests.erl`, `test/aws_node_health_metrics_tests.erl`, `test/aws_node_health_config_tests.erl` (eunit) - row validation and stale-row pruning, the collector's sample builders, and the config reads and bounds
+- `test/aws_node_health_SUITE.erl` (Common Test) - boots a real broker, lets `aws_sup` start the worker and register the collector from config, and drives the verdict paths by injecting synthetic peer rows through the worker's public API, then reads the `rabbitmq_aws_node_health_*` families through the real Prometheus text format
 
-Run them per `CONTRIBUTING.md`, for example `make eunit` for the unit and property suites, or `make ct-aws_node_health_SUITE` for the integration suite.
+Run them as described in `AGENTS.md`, for example `make eunit` for the unit suites, `make ct-prop_aws_node_health` for the property suite, or `make ct-aws_node_health` for the integration suite.
 
 ## In-vivo validation
 
@@ -144,9 +144,9 @@ ssh "$fault_ssh" "sudo tc qdisc del dev $iface root 2>/dev/null; sudo tc qdisc s
 
 A continuous 50% egress-loss fault on a three-node cluster, observed with the driver above (`match, ok` on every sample, so the recovered path is trustworthy):
 
-- Onset: the candidate is attributed within a few seconds via P1. Stochastic loss oscillates the probability across the extreme threshold before it pins high, and those crossings trip the flap path well before the extreme fraction can fill P2's gate.
-- Sustained: by roughly `extreme_frac * window` ticks (about 24s at the defaults) the extreme fraction fills, the probability is pinned (inbound median 1.0, all window samples extreme), the flap count decays to zero so P1 no longer fires, and P2 holds the suspect for the remainder of the fault. Verified with the fault confirmed present on every poll, the verdict never fell back to `clean`.
-- P3 never fired for this egress-only fault: the degraded node still saw its peers normally, so its own-outbound minimum stayed near zero.
-- No healthy node was attributed at any point, and the verdict returned to `clean` after the fault was removed and the window flushed.
+- Onset: the candidate is attributed within a few seconds via P1. Stochastic loss oscillates the probability across the extreme threshold before it pins high, and those crossings trip the flap path well before the extreme fraction can fill P2's gate
+- Sustained: by roughly `extreme_frac * window` ticks (about 24s at the defaults) the extreme fraction fills, the probability is pinned (inbound median 1.0, all window samples extreme), the flap count decays to zero so P1 no longer fires, and P2 holds the suspect for the remainder of the fault. Verified with the fault confirmed present on every poll, the verdict never fell back to `clean`
+- P3 never fired for this egress-only fault: the degraded node still saw its peers normally, so its own-outbound minimum stayed near zero
+- No healthy node was attributed at any point, and the verdict returned to `clean` after the fault was removed and the window flushed
 
 The onset-via-P1 and sustained-via-P2 behaviours are pinned as regression guards in `test/aws_node_health_tests.erl` (`continuous_loss_onset_is_attributed_via_p1_test` and `sustained_egress_fault_is_held_via_p2_without_flaps_test`).
