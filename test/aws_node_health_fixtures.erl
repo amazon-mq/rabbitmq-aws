@@ -3,13 +3,14 @@
 %% vim:ft=erlang:
 %% -*- mode: erlang; -*-
 
-%% Generated fixtures for aws_node_health calibration tests.
+%% Generated fixtures for the aws_node_health replay tests.
 %% Source: captured per-node peer-down probability samples from a 3-node
 %% RabbitMQ cluster (ha-mode:all) under tc/netem packet-loss injection.
 %% Each snapshot is #{Observer => #{Peer => Probability}} at one sample time.
 %% run1: one node under periodic egress loss, no other impairment.
-%% run2: uniform 8% loss on all nodes, then one node at 40% (note: the
-%%       'clear' phase is affected by an unrelated OOM restart; not asserted).
+%% run2: uniform 8% loss on all nodes, then one node at 40%. An unrelated OOM
+%%       restart hit rmq2 in the 'clear' phase, and rmq2 reports nothing from
+%%       that phase's fifth snapshot on.
 %% run3: uniform 4% loss on all nodes, then one node at 25% (clean run).
 -module(aws_node_health_fixtures).
 
