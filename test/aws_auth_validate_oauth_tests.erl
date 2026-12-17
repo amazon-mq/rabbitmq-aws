@@ -289,50 +289,6 @@ ssl_options_bad_cacert_arn_rejected_test() ->
 %% Network phase (mocked): JWKS well-formedness
 %%--------------------------------------------------------------------
 
-%% A 200 response with {"keys":[{...}]} is well-formed -> ok.
-jwks_valid_200_test_() ->
-    {setup, fun setup_httpc_mock/0, fun teardown_httpc_mock/1, fun(_) ->
-        JwksBody = rabbit_json:encode(#{
-            <<"keys">> => [
-                #{<<"kty">> => <<"RSA">>, <<"kid">> => <<"key1">>}
-            ]
-        }),
-        mock_httpc_response(200, JwksBody),
-        mock_arn_resolve_noop(),
-        Result = aws_auth_validate_oauth:validate(jwks_body()),
-        [?_assertEqual(ok, Result)]
-    end}.
-
-%% A 200 with {"keys":[]} (empty array) -> auth_failed.
-jwks_empty_keys_test_() ->
-    {setup, fun setup_httpc_mock/0, fun teardown_httpc_mock/1, fun(_) ->
-        JwksBody = rabbit_json:encode(#{<<"keys">> => []}),
-        mock_httpc_response(200, JwksBody),
-        mock_arn_resolve_noop(),
-        Result = aws_auth_validate_oauth:validate(jwks_body()),
-        [?_assertMatch({error, auth_failed, _}, Result)]
-    end}.
-
-%% A 200 with a non-JWKS body (no "keys" field) -> auth_failed.
-jwks_non_jwks_body_test_() ->
-    {setup, fun setup_httpc_mock/0, fun teardown_httpc_mock/1, fun(_) ->
-        NotJwks = rabbit_json:encode(#{<<"something">> => <<"else">>}),
-        mock_httpc_response(200, NotJwks),
-        mock_arn_resolve_noop(),
-        Result = aws_auth_validate_oauth:validate(jwks_body()),
-        [?_assertMatch({error, auth_failed, _}, Result)]
-    end}.
-
-%% A non-200 HTTP response -> auth_failed (endpoint reachable but not
-%% serving a JWKS).
-jwks_non_200_test_() ->
-    {setup, fun setup_httpc_mock/0, fun teardown_httpc_mock/1, fun(_) ->
-        mock_httpc_response(403, <<"Forbidden">>),
-        mock_arn_resolve_noop(),
-        Result = aws_auth_validate_oauth:validate(jwks_body()),
-        [?_assertMatch({error, auth_failed, _}, Result)]
-    end}.
-
 %% An httpc transport error -> connection_failed.
 jwks_connection_error_test_() ->
     {setup, fun setup_httpc_mock/0, fun teardown_httpc_mock/1, fun(_) ->
@@ -349,24 +305,8 @@ jwks_connection_error_test_() ->
 %% Network phase (mocked): OIDC discovery
 %%--------------------------------------------------------------------
 
-%% When only issuer is given, the backend fetches .well-known/openid-configuration
-%% and extracts jwks_uri. A discovery doc lacking jwks_uri -> auth_failed.
-oidc_discovery_missing_jwks_uri_test_() ->
-    {setup, fun setup_httpc_mock/0, fun teardown_httpc_mock/1, fun(_) ->
-        %% First request = discovery, returns a doc without jwks_uri.
-        DiscoveryBody = rabbit_json:encode(#{
-            <<"issuer">> => <<"https://idp.example.com">>,
-            <<"authorization_endpoint">> => <<"https://idp.example.com/authorize">>
-        }),
-        meck:expect(aws_auth_validate_httpc, request, fun(_Method, _Req, _HttpOpts, _Profile) ->
-            {ok, 200, DiscoveryBody}
-        end),
-        mock_arn_resolve_noop(),
-        Result = aws_auth_validate_oauth:validate(issuer_body()),
-        [?_assertMatch({error, auth_failed, _}, Result)]
-    end}.
-
-%% A valid discovery doc with jwks_uri pointing to a valid JWKS -> ok.
+%% Discovery on a hostname, so that the derived `jwks_uri' goes through DNS
+%% resolution and pinning. The CT suite only uses loopback IP URLs.
 oidc_discovery_success_test_() ->
     {setup, fun setup_httpc_mock/0, fun teardown_httpc_mock/1, fun(_) ->
         JwksBody = rabbit_json:encode(#{
@@ -1361,19 +1301,14 @@ b64url(Bin) -> base64:encode(Bin, #{mode => urlsafe, padding => false}).
 issuer_body() ->
     #{<<"issuer">> => <<"https://idp.example.com">>}.
 
-%% Setup meck for httpc and inets (the backend starts/stops an ephemeral
-%% httpc profile). Also mock inet for DNS resolution in the network phase
-%% so the resolve_and_pin step does not hit real DNS.
+%% Fake the probe profile and DNS, so that only `aws_auth_validate_httpc:request/4'
+%% needs a per-test expectation.
 setup_httpc_mock() ->
     %% Ensure no stale mocks from a prior group whose teardown was skipped.
-    catch meck:unload(httpc),
     catch meck:unload(aws_auth_validate_httpc),
-    catch meck:unload(inets),
     catch meck:unload(inet),
     catch meck:unload(aws_arn_util),
-    ok = meck:new(httpc, [unstick, non_strict]),
     ok = meck:new(aws_auth_validate_httpc, [passthrough]),
-    ok = meck:new(inets, [unstick, non_strict]),
     ok = meck:new(inet, [unstick, passthrough]),
     %% Create the aws_arn_util mock up front (passthrough) so a test's
     %% meck:expect(aws_arn_util, ...) always lands on a mecked module rather
@@ -1381,11 +1316,8 @@ setup_httpc_mock() ->
     %% simply never trigger it. (Previously tests relied on leaked mock state
     %% from an earlier case, which was order-dependent and fragile.)
     ok = meck:new(aws_arn_util, [passthrough]),
-    %% Default: inets profile start/stop always succeed.
-    meck:expect(inets, start, fun(httpc, _Opts) -> {ok, self()} end),
-    meck:expect(inets, stop, fun(httpc, _Profile) -> ok end),
-    %% Default: httpc set_options succeeds.
-    meck:expect(httpc, set_options, fun(_Opts, _Profile) -> ok end),
+    meck:expect(aws_auth_validate_httpc, claim_probe_profile, fun(_Prefix) -> {ok, test_profile} end),
+    meck:expect(aws_auth_validate_httpc, stop_probe_profile, fun(_Profile) -> ok end),
     %% DNS resolution returns a safe public IP for any hostname. This avoids
     %% hitting real DNS and ensures resolve_and_pin's SSRF re-check passes.
     meck:expect(inet, getaddrs, fun
@@ -1397,9 +1329,7 @@ setup_httpc_mock() ->
     ok.
 
 teardown_httpc_mock(_) ->
-    catch meck:unload(httpc),
     catch meck:unload(aws_auth_validate_httpc),
-    catch meck:unload(inets),
     catch meck:unload(inet),
     catch meck:unload(aws_arn_util),
     ok.

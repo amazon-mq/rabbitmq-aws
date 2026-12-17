@@ -376,8 +376,8 @@ http_arn_not_resolved_on_bad_method_test_() ->
     {setup,
         fun() ->
             ok = meck:new(aws_arn_util, [passthrough]),
-            ok = meck:new(httpc, [unstick, passthrough]),
             ok = meck:new(aws_auth_validate_httpc, [passthrough]),
+            mock_probe_profile(),
             meck:expect(aws_arn_util, resolve_arn, fun(_Arn, State) -> {ok, ?SECRET, State} end),
             meck:expect(aws_auth_validate_httpc, request, fun(_M, _R, _H, _P) ->
                 {error, {failed_connect, []}}
@@ -386,7 +386,6 @@ http_arn_not_resolved_on_bad_method_test_() ->
         end,
         fun(_) ->
             meck:unload(aws_auth_validate_httpc),
-            meck:unload(httpc),
             meck:unload(aws_arn_util)
         end,
         fun(_) ->
@@ -413,8 +412,8 @@ http_arn_not_resolved_on_ssrf_denied_test_() ->
     {setup,
         fun() ->
             ok = meck:new(aws_arn_util, [passthrough]),
-            ok = meck:new(httpc, [unstick, passthrough]),
             ok = meck:new(aws_auth_validate_httpc, [passthrough]),
+            mock_probe_profile(),
             meck:expect(aws_arn_util, resolve_arn, fun(_Arn, State) -> {ok, ?SECRET, State} end),
             meck:expect(aws_auth_validate_httpc, request, fun(_M, _R, _H, _P) ->
                 {error, {failed_connect, []}}
@@ -423,7 +422,6 @@ http_arn_not_resolved_on_ssrf_denied_test_() ->
         end,
         fun(_) ->
             meck:unload(aws_auth_validate_httpc),
-            meck:unload(httpc),
             meck:unload(aws_arn_util)
         end,
         fun(_) ->
@@ -452,9 +450,8 @@ http_arn_resolved_after_pure_pass_test_() ->
         fun() ->
             ok = meck:new(aws_arn_util, [passthrough]),
             ok = meck:new(aws_iam, [no_link]),
-            ok = meck:new(httpc, [unstick, passthrough]),
             ok = meck:new(aws_auth_validate_httpc, [passthrough]),
-            ok = meck:new(inets, [unstick, passthrough]),
+            mock_probe_profile(),
             %% Resolving a cacertfile_arn now requires a configured assume_role
             %% (the instance-role fallback is refused). Configure one and stub the
             %% STS call so resolution proceeds under the assumed state.
@@ -463,13 +460,6 @@ http_arn_resolved_after_pure_pass_test_() ->
             ]),
             meck:expect(aws_iam, assume_role, fun(_RoleArn, State) -> {ok, State} end),
             meck:expect(aws_arn_util, resolve_arn, fun(_Arn, State) -> {ok, ?SECRET, State} end),
-            %% Let the ephemeral probe profile start/stop so execution reaches
-            %% build_client_ssl_opts (which resolves the ARN) -- otherwise an
-            %% inets:start failure in the bare eunit node short-circuits to
-            %% connection_failed before any resolve.
-            meck:expect(inets, start, fun(httpc, _) -> {ok, self()} end),
-            meck:expect(inets, stop, fun(httpc, _) -> ok end),
-            meck:expect(httpc, set_options, fun(_, _) -> ok end),
             meck:expect(aws_auth_validate_httpc, request, fun(_M, _R, _H, _P) ->
                 {error, {failed_connect, []}}
             end),
@@ -477,9 +467,7 @@ http_arn_resolved_after_pure_pass_test_() ->
         end,
         fun(_) ->
             application:unset_env(aws, arn_config),
-            meck:unload(inets),
             meck:unload(aws_auth_validate_httpc),
-            meck:unload(httpc),
             catch meck:unload(aws_iam),
             meck:unload(aws_arn_util)
         end,
@@ -512,23 +500,17 @@ http_no_arn_request_resolves_nothing_test_() ->
     {setup,
         fun() ->
             ok = meck:new(aws_arn_util, [passthrough]),
-            ok = meck:new(httpc, [unstick, passthrough]),
             ok = meck:new(aws_auth_validate_httpc, [passthrough]),
-            ok = meck:new(inets, [unstick, passthrough]),
+            mock_probe_profile(),
             application:unset_env(aws, arn_config),
             meck:expect(aws_arn_util, resolve_arn, fun(_Arn, State) -> {ok, ?SECRET, State} end),
-            meck:expect(inets, start, fun(httpc, _) -> {ok, self()} end),
-            meck:expect(inets, stop, fun(httpc, _) -> ok end),
-            meck:expect(httpc, set_options, fun(_, _) -> ok end),
             meck:expect(aws_auth_validate_httpc, request, fun(_M, _R, _H, _P) ->
                 {ok, 200, <<"allow">>}
             end),
             ok
         end,
         fun(_) ->
-            meck:unload(inets),
             meck:unload(aws_auth_validate_httpc),
-            meck:unload(httpc),
             meck:unload(aws_arn_util)
         end,
         fun(_) ->
@@ -698,8 +680,8 @@ http_cacert_resolution_does_not_leak_test_() ->
         fun() ->
             ok = meck:new(aws_arn_util, [passthrough]),
             ok = meck:new(aws_iam, [no_link]),
-            ok = meck:new(httpc, [unstick, passthrough]),
             ok = meck:new(aws_auth_validate_httpc, [passthrough]),
+            mock_probe_profile(),
             %% cacertfile_arn resolution requires a configured assume_role.
             application:set_env(aws, arn_config, [
                 {assume_role_arn, "arn:aws:iam::123456789012:role/r"}
@@ -714,7 +696,6 @@ http_cacert_resolution_does_not_leak_test_() ->
         fun(_) ->
             application:unset_env(aws, arn_config),
             meck:unload(aws_auth_validate_httpc),
-            meck:unload(httpc),
             catch meck:unload(aws_iam),
             meck:unload(aws_arn_util)
         end,
@@ -746,18 +727,13 @@ http_cacert_resolution_does_not_leak_test_() ->
 http_probe_raise_does_not_leak_test_() ->
     {setup,
         fun() ->
-            ok = meck:new(httpc, [unstick, passthrough]),
             ok = meck:new(aws_auth_validate_httpc, [passthrough]),
-            ok = meck:new(inets, [unstick, passthrough]),
+            mock_probe_profile(),
             ok = meck:new(inet, [unstick, passthrough]),
             %% The probe raises with the sentinel in the raised term.
             meck:expect(aws_auth_validate_httpc, request, fun(_M, _R, _H, _P) ->
                 erlang:error({boom, ?SECRET})
             end),
-            %% Let the ephemeral profile start/stop succeed.
-            meck:expect(inets, start, fun(httpc, _) -> {ok, self()} end),
-            meck:expect(inets, stop, fun(httpc, _) -> ok end),
-            meck:expect(httpc, set_options, fun(_, _) -> ok end),
             %% Pin the resolved IP so resolve_and_pin succeeds (literal IP
             %% in the URL skips DNS).
             meck:expect(inet, getaddrs, fun(_, _) -> {ok, [{8, 8, 8, 8}]} end),
@@ -765,9 +741,7 @@ http_probe_raise_does_not_leak_test_() ->
         end,
         fun(_) ->
             meck:unload(inet),
-            meck:unload(inets),
-            meck:unload(aws_auth_validate_httpc),
-            meck:unload(httpc)
+            meck:unload(aws_auth_validate_httpc)
         end,
         fun(_) ->
             %% Body with a literal-IP URL so resolve_and_pin does not need DNS.
@@ -786,7 +760,7 @@ http_probe_raise_does_not_leak_test_() ->
             ]
         end}.
 
-%% claim_probe_profile/2 must ADVANCE past a slot that inets:start reports as
+%% `claim_probe_profile/1' must ADVANCE past a slot that inets:start reports as
 %% already_present, not fail the request closed. already_present arises when a
 %% concurrent validation is mid-teardown: inets:stop/2 runs terminate_child then
 %% delete_child as two supervisor calls, and a permanent httpc-profile child
@@ -943,6 +917,11 @@ http_hostname_verification_bad_value_test() ->
 %%--------------------------------------------------------------------
 %% Helpers
 %%--------------------------------------------------------------------
+
+%% `aws_auth_validate_httpc' must already be mecked.
+mock_probe_profile() ->
+    meck:expect(aws_auth_validate_httpc, claim_probe_profile, fun(_Prefix) -> {ok, test_profile} end),
+    meck:expect(aws_auth_validate_httpc, stop_probe_profile, fun(_Profile) -> ok end).
 
 %% A minimally-valid body that PASSES every pure-validation step (paths,
 %% http_method, ssl_options, SSRF guard) so the ARN-first / probe path is the
