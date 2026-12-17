@@ -17,7 +17,9 @@
 %% node attribution on its own. Rather than stand up a multi-node cluster (no
 %% other suite here does, and real per-node faults are not reproducible in CT),
 %% the verdict paths are driven deterministically by casting synthetic peer
-%% rows into the running worker and calling refresh/0. The feature is booted
+%% rows into the running worker and calling refresh/0. The worker only scores
+%% rows from cluster members, so those cases run against a worker whose
+%% `peers_fun` lists the synthetic observers. The feature is booted
 %% with window = 1, stale_ticks = 1, confirm_ticks = 1, clear_ticks = 1 and a
 %% very long interval so a single injected snapshot decides the verdict, only
 %% freshly-cast rows survive into each cycle (keeping test cases isolated), and
@@ -32,10 +34,13 @@
 
 %% Synthetic peer/observer node names used to build injected matrices. They are
 %% never real nodes -- only data keys the scorer reasons over.
--define(FAULTY, 'rabbit@nh_faulty').
--define(OBS_A, 'rabbit@nh_a').
--define(OBS_B, 'rabbit@nh_b').
--define(OBS_C, 'rabbit@nh_c').
+-define(FAULTY, fake(nh_faulty)).
+-define(OBS_A, fake(nh_a)).
+-define(OBS_B, fake(nh_b)).
+-define(OBS_C, fake(nh_c)).
+-define(FAKE_MEMBERS_CASES, [
+    injected_suspect_via_p2, injected_cluster_wide, renamed_families_render
+]).
 
 %%====================================================================
 %% CT callbacks
@@ -70,7 +75,7 @@ end_per_suite(Config) ->
     Config.
 
 init_per_group(feature_enabled, Config) ->
-    setup_broker(Config, [
+    Config1 = setup_broker(Config, [
         {node_health_enabled, true},
         %% One snapshot decides; only just-cast rows survive a cycle; the
         %% published flags flip on a single confirming/clearing cycle; the
@@ -80,7 +85,14 @@ init_per_group(feature_enabled, Config) ->
         {node_health_confirm_ticks, 1},
         {node_health_clear_ticks, 1},
         {node_health_interval_ms, 3600000}
-    ]);
+    ]),
+    case Config1 of
+        {skip, _} = Skip ->
+            Skip;
+        _ ->
+            ok = rabbit_ct_broker_helpers:add_code_path_to_all_nodes(Config1, ?MODULE),
+            Config1
+    end;
 init_per_group(feature_disabled, Config) ->
     setup_broker(Config, [{node_health_enabled, false}]).
 
@@ -92,9 +104,20 @@ end_per_group(_Group, Config) ->
 
 init_per_testcase(TC, Config) ->
     rabbit_ct_helpers:testcase_started(Config, TC),
+    case lists:member(TC, ?FAKE_MEMBERS_CASES) of
+        true ->
+            Members = [?FAULTY, ?OBS_A, ?OBS_B, ?OBS_C],
+            ok = rpc(Config, ?MODULE, start_worker_with_members, [Members]);
+        false ->
+            ok
+    end,
     Config.
 
 end_per_testcase(TC, Config) ->
+    case lists:member(TC, ?FAKE_MEMBERS_CASES) of
+        true -> ok = rpc(Config, ?MODULE, restore_supervised_worker, []);
+        false -> ok
+    end,
     rabbit_ct_helpers:testcase_finished(Config, TC),
     Config.
 
@@ -216,6 +239,25 @@ disabled_no_worker_no_metrics(Config) ->
 
 rpc(Config, M, F, A) ->
     rabbit_ct_broker_helpers:rpc(Config, 0, M, F, A).
+
+%% The synthetic nodes are on the CT node's host, so a gossip send to one fails
+%% at once.
+fake(Name) ->
+    [_, Host] = string:split(atom_to_list(node()), "@"),
+    list_to_atom(atom_to_list(Name) ++ "@" ++ Host).
+
+%% Runs on the broker: replaces the supervised worker with one whose members
+%% are the synthetic nodes.
+start_worker_with_members(Members) ->
+    ok = supervisor:terminate_child(aws_node_health_sup, aws_node_health_worker),
+    {ok, Pid} = aws_node_health_worker:start_link(#{peers_fun => fun() -> Members end}),
+    unlink(Pid),
+    ok.
+
+restore_supervised_worker() ->
+    ok = gen_server:stop(aws_node_health_worker),
+    {ok, _} = supervisor:restart_child(aws_node_health_sup, aws_node_health_worker),
+    ok.
 
 %% Record a synthetic observer row in the running worker. The cast is queued
 %% before the subsequent refresh call in the worker's mailbox, so the row is in

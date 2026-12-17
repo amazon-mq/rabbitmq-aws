@@ -11,7 +11,8 @@
 %% unlabelled cluster-level gauge:
 %%
 %%   rabbitmq_aws_node_health_peer_down_probability -- this node's own view of each peer's
-%%       down-probability (the raw failure-detector row; needs no gossip).
+%%       down-probability (its last good failure-detector row, limited to cluster
+%%       members; needs no gossip).
 %%   rabbitmq_aws_node_health_peer_down_suspected   -- 1 if the cross-node decision attributes
 %%       that peer as the single degraded node, else 0.
 %%   rabbitmq_aws_node_health_peer_down_confidence  -- confidence in [0,1] that the peer is the

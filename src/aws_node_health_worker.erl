@@ -35,13 +35,15 @@
 %% Exported for unit tests of the otherwise-internal pure helpers.
 -ifdef(TEST).
 -export([
+    sample_failure_probabilities/0,
     record_row/4,
     strip_ticks/1,
     prune_stale_rows/3,
     push_window/3,
     valid_row/1,
     resolve_published/4,
-    default_config/0
+    default_config/0,
+    cluster_peers/1
 ]).
 -endif.
 
@@ -54,7 +56,7 @@
 -record(state, {
     self_node :: node(),
     peers_fun :: fun(() -> [node()]),
-    sample_fun :: fun(() -> view()),
+    sample_fun :: fun(() -> view() | unavailable),
     rows = #{} :: rows(),
     own_row = #{} :: view(),
     window = [] :: [snapshot()],
@@ -82,7 +84,9 @@
     %% non-cluster_wide count toward clearing.
     cw_confirmed = false :: boolean(),
     cw_arm = 0 :: non_neg_integer(),
-    cw_miss = 0 :: non_neg_integer()
+    cw_miss = 0 :: non_neg_integer(),
+    %% the last member list `peers_fun` returned, used when it fails
+    members = error :: {ok, [node()]} | error
 }).
 
 %%--------------------------------------------------------------------
@@ -97,8 +101,8 @@ start_link() ->
 start_link(Config) ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, Config, []).
 
-%% This node's own most recent view of its peers (its raw failure-detector
-%% row) together with the latest verdict and scores, fetched in one call so a
+%% This node's last good view of its peers, limited to cluster members, together
+%% with the latest verdict and scores, fetched in one call so a
 %% scrape reads a consistent pair from a single tick and blocks at most
 %% REPORT_TIMEOUT_MS rather than making two separate calls.
 -spec report() -> {view(), aws_node_health:result()}.
@@ -135,8 +139,10 @@ default_config() ->
         %% never fills enough of the window to cross the firing thresholds and
         %% the culprit is never attributed. Gossiping a row to a down or
         %% unreachable member is a harmless no-op (the cast is dropped), so
-        %% filtering by "running" buys nothing and costs correctness.
-        peers_fun => fun() -> rabbit_nodes:list_members() -- [node()] end,
+        %% filtering by "running" buys nothing and costs correctness. With
+        %% Khepri, a failed read returns no members, so a list without this
+        %% node counts as a failed read.
+        peers_fun => fun() -> cluster_peers(rabbit_nodes:list_members()) end,
         %% samples this node's per-peer down-probability view
         sample_fun => fun sample_failure_probabilities/0
     },
@@ -152,9 +158,9 @@ default_config() ->
 %% the very congestion this detector exists to attribute, aten_sink's mailbox can
 %% back up, so we must not run that call unbounded on the cycle path (that would
 %% reintroduce the same stall the list_running fix removed). Run it in a
-%% short-lived monitored process and give up after SAMPLE_TIMEOUT_MS, yielding an
-%% empty view (as for any other sampling failure) so the loop stays responsive.
--spec sample_failure_probabilities() -> view().
+%% short-lived monitored process and give up after SAMPLE_TIMEOUT_MS, returning
+%% `unavailable` (as for any other sampling failure) so the loop stays responsive.
+-spec sample_failure_probabilities() -> view() | unavailable.
 sample_failure_probabilities() ->
     Parent = self(),
     {Pid, Ref} = spawn_monitor(fun() ->
@@ -162,24 +168,26 @@ sample_failure_probabilities() ->
             try
                 aten_sink:get_failure_probabilities()
             catch
-                _:_ -> #{}
+                _:_ -> unavailable
             end,
         Parent ! {sample_result, self(), View}
     end),
     receive
-        {sample_result, Pid, View} when is_map(View) ->
+        {sample_result, Pid, View} ->
             erlang:demonitor(Ref, [flush]),
             View;
         {'DOWN', Ref, process, Pid, Reason} ->
-            ?AWS_LOG_ERROR("failed to sample peer failure probabilities: ~tp", [Reason]),
-            #{}
+            ?AWS_LOG_ERROR("failed to sample peer failure probabilities: ~ts", [
+                aws_log:format_term(Reason)
+            ]),
+            unavailable
     after ?SAMPLE_TIMEOUT_MS ->
         erlang:demonitor(Ref, [flush]),
         exit(Pid, kill),
         ?AWS_LOG_ERROR("peer failure-probability sample timed out after ~b ms", [
             ?SAMPLE_TIMEOUT_MS
         ]),
-        #{}
+        unavailable
     end.
 
 %%--------------------------------------------------------------------
@@ -213,7 +221,7 @@ handle_call(refresh, _From, State0) ->
 handle_call(_Request, _From, State) ->
     {reply, {error, unknown_request}, State}.
 
-handle_cast({peer_row, From, Row}, State) when is_map(Row) ->
+handle_cast({peer_row, From, Row}, State) when is_atom(From), is_map(Row) ->
     %% A row is a #{peer => probability_float}. Reject a row whose values are
     %% not numeric so a version-skewed or buggy peer cannot crash the cycle
     %% path downstream in median/1. Silently drop unknown casts.
@@ -223,9 +231,9 @@ handle_cast({peer_row, From, Row}, State) when is_map(Row) ->
             {noreply, State#state{rows = Rows}};
         false ->
             ?AWS_LOG_WARNING(
-                "node_health: dropping malformed peer_row from ~p "
+                "node_health: dropping malformed peer_row from ~ts "
                 "(invalid keys or out-of-range values)",
-                [From]
+                [aws_log:format_term(From)]
             ),
             {noreply, State}
     end;
@@ -249,16 +257,30 @@ terminate(_Reason, _State) ->
 cycle(State0) ->
     Tick = State0#state.tick + 1,
     SampleFun = State0#state.sample_fun,
-    OwnRow = SampleFun(),
-    Rows0 = record_row(State0#state.rows, State0#state.self_node, OwnRow, Tick),
-    gossip(State0#state.peers_fun, State0#state.self_node, OwnRow),
+    Self = State0#state.self_node,
+    Members = members(State0#state.peers_fun, State0#state.members),
+    %% A failed sample is neither recorded nor gossiped, so the last good row
+    %% ages out through `stale_ticks` instead of being replaced by an empty one.
+    Rows0 =
+        case SampleFun() of
+            Row when is_map(Row) ->
+                gossip(Members, Self, Row),
+                record_row(State0#state.rows, Self, Row, Tick);
+            _ ->
+                State0#state.rows
+        end,
     StaleTicks = State0#state.stale_ticks,
     %% Prune stale rows once, then derive this tick's snapshot (observer -> view)
     %% from the pruned map, so the staleness predicate runs a single pass. The
     %% prune is written back to persistent state so node names that never come
     %% back (e.g. after an instance replacement) drop out of state, not just out
     %% of each transient snapshot.
-    Rows = prune_stale_rows(Rows0, Tick, StaleTicks),
+    Rows = prune_stale_rows(member_rows(Members, Self, Rows0), Tick, StaleTicks),
+    OwnRow =
+        case Rows of
+            #{Self := {_, Own}} -> Own;
+            #{} -> #{}
+        end,
     Snapshot = strip_ticks(Rows),
     Window = push_window(State0#state.window, Snapshot, State0#state.window_max),
     Raw = aws_node_health:analyze(State0#state.analysis, Window),
@@ -268,7 +290,8 @@ cycle(State0) ->
         own_row = OwnRow,
         window = Window,
         tick = Tick,
-        latest = Published
+        latest = Published,
+        members = Members
     }.
 
 %% Hysteresis. `analyze/2` produces a fresh verdict each tick; that per-tick
@@ -436,25 +459,42 @@ non_suspect_verdict(false) -> clean.
 zero_suspect(Scores) ->
     maps:map(fun(_N, S) -> S#{suspected => 0, confidence => 0.0} end, Scores).
 
-gossip(PeersFun, Self, Row) ->
-    %% PeersFun typically reads the cluster metadata store
-    %% (rabbit_nodes:list_members). During metadata-store instability -- the
-    %% exact condition this detector targets -- that read can raise; a
-    %% propagated exception here would crash the worker and, under the shared
-    %% supervisor intensity, could take down sibling features. Fall back to an
-    %% empty peer list on exception: a missed gossip round is recoverable, a
-    %% crash-loop is not.
-    Peers =
-        try
-            PeersFun()
-        catch
-            Class:Reason ->
-                ?AWS_LOG_WARNING(
-                    "node_health: peers_fun raised ~p:~p; gossiping to no peers this tick",
-                    [Class, Reason]
-                ),
-                []
-        end,
+cluster_peers(Members) ->
+    case lists:member(node(), Members) of
+        true -> Members -- [node()];
+        false -> error(this_node_not_in_members)
+    end.
+
+%% PeersFun typically reads the cluster metadata store, which can fail during
+%% the metadata-store instability this detector targets. The last member list
+%% is then used, so the worker neither crash-loops nor scores rows from nodes
+%% that are not members.
+members(PeersFun, Last) ->
+    try
+        {ok, PeersFun()}
+    catch
+        Class:Reason ->
+            ?AWS_LOG_WARNING(
+                "node_health: peers_fun raised ~tp:~ts; using the last member list",
+                [Class, aws_log:format_term(Reason)]
+            ),
+            Last
+    end.
+
+%% Only cluster members' rows and views of members are scored. Until a member
+%% list has been read, the rows are kept as they are.
+member_rows({ok, Peers}, Self, Rows) ->
+    Members = [Self | Peers],
+    maps:map(
+        fun(_Observer, {Tick, View}) -> {Tick, maps:with(Members, View)} end,
+        maps:with(Members, Rows)
+    );
+member_rows(error, _Self, Rows) ->
+    Rows.
+
+gossip(error, _Self, _Row) ->
+    ok;
+gossip({ok, Peers}, Self, Row) ->
     lists:foreach(
         fun(Peer) ->
             gen_server:cast({?MODULE, Peer}, {peer_row, Self, Row})
