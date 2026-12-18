@@ -115,7 +115,7 @@ resolve_published_present_suspect_takes_precedence_test() ->
 worker_config(SampleFun) ->
     #{
         self_node => rmq0,
-        peers_fun => fun() -> [] end,
+        peers_fun => fun() -> [rmq1, rmq2] end,
         sample_fun => SampleFun,
         %% window_max = 1 keeps the window always "full" (one snapshot), so these
         %% integration tests exercise the gen_server plumbing and the debounce in
@@ -269,4 +269,110 @@ worker_clears_confirmed_suspect_when_verdict_turns_cluster_wide_test() ->
     after
         gen_server:stop(Pid),
         ets:delete(T)
+    end.
+
+%% A failed sample leaves the last good row in place to age out through
+%% `stale_ticks`, so the probability gauges don't empty on one slow sample.
+failed_sample_keeps_the_last_own_row_test() ->
+    T = ets:new(nh_sampler, [set, public]),
+    ets:insert(T, {row, #{rmq1 => 0.2, rmq2 => 0.0}}),
+    SampleFun = fun() ->
+        [{row, R}] = ets:lookup(T, row),
+        R
+    end,
+    Cfg = (worker_config(SampleFun))#{stale_ticks => 1},
+    {ok, Pid} = aws_node_health_worker:start_link(Cfg),
+    try
+        _ = aws_node_health_worker:refresh(),
+        ets:insert(T, {row, unavailable}),
+        _ = aws_node_health_worker:refresh(),
+        ?assertMatch({#{rmq1 := 0.2, rmq2 := +0.0}, _}, aws_node_health_worker:report()),
+        _ = aws_node_health_worker:refresh(),
+        ?assertEqual(0, map_size(element(1, aws_node_health_worker:report())))
+    after
+        gen_server:stop(Pid),
+        ets:delete(T)
+    end.
+
+%% A sample that times out or raises is `unavailable`, not an empty row that
+%% would replace this node's last good row on its peers.
+failed_default_sample_is_unavailable_test() ->
+    ?assertEqual(undefined, whereis(aten_sink)),
+    ?assertEqual(unavailable, aws_node_health_worker:sample_failure_probabilities()),
+    Silent = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    try
+        register(aten_sink, Silent),
+        ?assertEqual(unavailable, aws_node_health_worker:sample_failure_probabilities())
+    after
+        Silent ! stop
+    end.
+
+%% Rows from a node that isn't a cluster member, views of such a node, and rows
+%% from a `From` that isn't a node name are never scored or exported as a peer.
+rows_from_non_members_are_not_scored_test() ->
+    Cfg = (worker_config(fun() -> #{rmq1 => 0.0, rmq2 => 0.0} end))#{confirm_ticks => 1},
+    {ok, Pid} = aws_node_health_worker:start_link(Cfg),
+    try
+        gen_server:cast(
+            aws_node_health_worker, {peer_row, rmq1, #{rmq0 => 1.0, rmq2 => 0.0, rmq9 => 1.0}}
+        ),
+        gen_server:cast(aws_node_health_worker, {peer_row, rmq2, #{rmq0 => 1.0, rmq1 => 0.0}}),
+        gen_server:cast(aws_node_health_worker, {peer_row, rmq9, #{}}),
+        gen_server:cast(aws_node_health_worker, {peer_row, {rmq9, <<"v2">>}, #{rmq0 => 0.0}}),
+        #{verdict := Verdict, scores := Scores} = aws_node_health_worker:refresh(),
+        ?assertEqual({suspect, rmq0}, Verdict),
+        ?assertEqual([rmq0, rmq1, rmq2], lists:sort(maps:keys(Scores)))
+    after
+        gen_server:stop(Pid)
+    end.
+
+%% With Khepri a failed member read returns no members, which must not read as
+%% a cluster of one.
+cluster_peers_test() ->
+    ?assertEqual([rmq1], aws_node_health_worker:cluster_peers([node(), rmq1])),
+    ?assertError(this_node_not_in_members, aws_node_health_worker:cluster_peers([])).
+
+%% A `peers_fun` that fails after a good read keeps the last member list.
+failed_member_read_uses_the_last_member_list_test() ->
+    T = ets:new(nh_peers, [set, public]),
+    ets:insert(T, {peers, {ok, [rmq1, rmq2]}}),
+    Cfg = (worker_config(fun() -> #{rmq1 => 0.0, rmq2 => 0.0} end))#{
+        peers_fun => fun() ->
+            case ets:lookup(T, peers) of
+                [{peers, {ok, P}}] -> P;
+                [{peers, raise}] -> error(metadata_store_unavailable)
+            end
+        end
+    },
+    {ok, Pid} = aws_node_health_worker:start_link(Cfg),
+    unlink(Pid),
+    try
+        _ = aws_node_health_worker:refresh(),
+        ets:insert(T, {peers, raise}),
+        gen_server:cast(aws_node_health_worker, {peer_row, rmq9, #{rmq0 => 0.0}}),
+        #{scores := Scores} = aws_node_health_worker:refresh(),
+        ?assertEqual([rmq0, rmq1, rmq2], lists:sort(maps:keys(Scores)))
+    after
+        catch gen_server:stop(Pid),
+        ets:delete(T)
+    end.
+
+%% Until a member list has been read, a row from a `From` that isn't a node
+%% name is still dropped.
+row_from_a_non_atom_is_dropped_test() ->
+    Cfg = (worker_config(fun() -> #{} end))#{
+        peers_fun => fun() -> error(metadata_store_unavailable) end
+    },
+    {ok, Pid} = aws_node_health_worker:start_link(Cfg),
+    unlink(Pid),
+    try
+        gen_server:cast(aws_node_health_worker, {peer_row, {rmq9, <<"v2">>}, #{rmq0 => 0.0}}),
+        #{scores := Scores} = aws_node_health_worker:refresh(),
+        ?assertEqual([rmq0], maps:keys(Scores))
+    after
+        catch gen_server:stop(Pid)
     end.

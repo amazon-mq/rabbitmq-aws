@@ -60,7 +60,7 @@ All keys are optional; the feature is disabled unless the toggle is set.
 | `aws.node_health.enabled` | `false` | `true` / `false` | Main toggle. When off, no worker runs and no metrics are registered. |
 | `aws.node_health.interval_ms` | `1000` | 500..60000 | Sampling and recompute period, in ms. Floored at 500 (a single sample may take up to that). |
 | `aws.node_health.window` | `30` | 1..600 | Number of snapshots in the rolling decision window. Capped because each tick rescans the whole window per node pair. |
-| `aws.node_health.stale_ticks` | `5` | 1..10000 | Drop a peer's row if it has not refreshed within this many ticks. |
+| `aws.node_health.stale_ticks` | `5` | 1..10000 | Drop a row, this node's own included, if it has not refreshed within this many ticks. After a failed sample, the last good own row, and so `rabbitmq_aws_node_health_peer_down_probability`, can be up to this many ticks old. |
 | `aws.node_health.confirm_ticks` | `3` | 1..10000 | Hysteresis: consecutive cycles a node must be the raw suspect before `suspected` is published. |
 | `aws.node_health.clear_ticks` | `3` | 1..10000 | Hysteresis: consecutive cycles without being the raw suspect before a published suspect clears. |
 

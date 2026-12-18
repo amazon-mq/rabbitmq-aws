@@ -3,14 +3,8 @@
 %% vim:ft=erlang:
 %% -*- mode: erlang; -*-
 
-%% Dedicated sub-supervisor for the node-health feature.
-%%
-%% The feature's worker is placed under its own supervisor (rather than
-%% directly under aws_sup with the auth_validation semaphore) so that a
-%% crash-looping node_health worker consumes only its own restart budget and
-%% cannot cascade a top-level restart that would also take down unrelated
-%% features. If this sub-supervisor itself exceeds its intensity, only
-%% node_health goes offline; the plugin's other features are unaffected.
+%% Supervises the node-health worker. When it exceeds its intensity it stops,
+%% and `aws_node_health_restarter` starts it again after a delay.
 -module(aws_node_health_sup).
 
 -behaviour(supervisor).
@@ -21,9 +15,8 @@ start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 
 init([]) ->
-    %% one_for_one with the same intensity/period aws_sup used to run at, but
-    %% scoped to this feature: at most 5 worker restarts in a 10-second window
-    %% before we give up on node_health specifically.
+    %% At most 5 worker restarts in 10 seconds. Past that this supervisor stops,
+    %% and `aws_node_health_restarter` starts it again after a delay.
     SupFlags = #{
         strategy => one_for_one,
         intensity => 5,
