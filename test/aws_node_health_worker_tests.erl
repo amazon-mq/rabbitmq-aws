@@ -574,6 +574,7 @@ silent_aten_sink_is_bounded_test() ->
                 gen_server:call(aws_node_health_worker, refresh, 2000)
             end),
             ?assertEqual({suspect, rmq0}, maps:get(verdict, Latest)),
+            ?assertMatch(#{rmq0 := #{inbound := 1.0}}, maps:get(scores, Latest)),
             ?assert(Us >= 500_000),
             ?assert(Us < 1_000_000)
         after
@@ -583,10 +584,10 @@ silent_aten_sink_is_bounded_test() ->
         Sink ! stop
     end.
 
-%% P2 needs a node extreme for `extreme_frac` of the configured window, so a
-%% worker that has just started does not attribute through P2 from its first
+%% P2 needs `extreme_frac` of half the configured window in extreme samples, so
+%% a worker that has just started doesn't attribute through P2 from its first
 %% few ticks.
-fresh_worker_does_not_attribute_via_p2_before_the_window_fills_test() ->
+fresh_worker_does_not_attribute_via_p2_from_its_first_ticks_test() ->
     Fault = {
         #{rmq1 => 0.0, rmq2 => 0.0},
         [{rmq1, #{rmq0 => 1.0, rmq2 => 0.0}}, {rmq2, #{rmq0 => 1.0, rmq1 => 0.0}}]

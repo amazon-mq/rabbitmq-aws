@@ -63,7 +63,8 @@
 -type snapshot() :: #{node() => view()}.
 -type verdict() :: clean | cluster_wide | {suspect, node()}.
 -type score() :: #{inbound => float(), confidence => float(), suspected => 0 | 1}.
--type result() :: #{verdict => verdict(), scores => #{node() => score()}}.
+-type path() :: p1 | p2 | p3 | none.
+-type result() :: #{verdict => verdict(), scores => #{node() => score()}, path => path()}.
 
 -export_type([snapshot/0, verdict/0, result/0]).
 
@@ -78,7 +79,8 @@ default_config() ->
         pristine => 0.05,
         %% P1: min upward crossings of `extreme` by the suspect within the window
         flap_min => 2,
-        %% P2: fraction of window suspect is extreme
+        %% P2: fraction of the suspect's samples, over at least half the window,
+        %% that are extreme
         extreme_frac => 0.8,
         %% P2: min lead of suspect over next node
         margin => 0.5,
@@ -108,125 +110,169 @@ default_config() ->
 
 -spec analyze(map(), [snapshot()]) -> result().
 analyze(_Config, []) ->
-    #{verdict => clean, scores => #{}};
+    #{verdict => clean, scores => #{}, path => none};
 analyze(Config0, Window) ->
     case all_nodes(Window) of
         [] ->
             %% A non-empty window whose snapshots carry no observers yields no
             %% nodes to judge; treat it as clean rather than crashing.
-            #{verdict => clean, scores => #{}};
+            #{verdict => clean, scores => #{}, path => none};
         Nodes ->
             analyze(maps:merge(default_config(), Config0), Window, Nodes)
     end.
 
 -spec analyze(map(), [snapshot()], [node()]) -> result().
-analyze(_Config, _Window, Nodes) when length(Nodes) < 3 ->
-    %% The cross-check majority attribution relies on requires at least three
-    %% observed nodes; a two-node matrix cannot tell which side of a link is
-    %% bad, so any verdict at that size is unreliable. Return the neutral
-    %% verdict and empty scores rather than emit a nonsense attribution during
-    %% transient rolling-restart windows.
-    #{verdict => clean, scores => empty_scores(Nodes)};
-analyze(Config, Window, Nodes) ->
+analyze(Config, Window0, Nodes) ->
+    %% A node that has no samples and no row in the newest snapshot, such as one
+    %% that has left or one that a single observer reports, is left out of
+    %% every row.
+    [Newest | _] = Window0,
+    Entries0 = entries(Window0),
+    Present =
+        #{
+            N => inbound_series(Entries0, N, fun sample/3) =/= [] orelse maps:is_key(N, Newest)
+         || N <- Nodes
+        },
+    Window = [strip(Snapshot, Present) || Snapshot <- Window0],
+    %% A two-node matrix cannot tell which side of a link is bad, so
+    %% attribution needs three nodes in the newest snapshot. Only those nodes
+    %% are candidates, while the views of a node that has left still count.
+    case snapshot_nodes(hd(Window)) of
+        Current when length(Current) < 3 ->
+            #{verdict => clean, scores => empty_scores(Nodes), path => none};
+        Current ->
+            score(Config, Window, Nodes, Current)
+    end.
+
+score(Config, Window, Nodes, Current) ->
     Extreme = maps:get(extreme, Config),
-    %% Compute each node's inbound series once and reuse it for the median,
-    %% the extreme fraction, and the flap count (each of which would otherwise
-    %% rescan the whole window).
-    InSeries = #{N => inbound_series(Window, N) || N <- Nodes},
-    %% Extreme-fraction denominator: the configured window size, not the current
-    %% (possibly still-filling) length. Right after boot or a worker restart the
-    %% window is short; dividing by its length would let a couple of extreme ticks
-    %% clear the "extreme for most of the window" bar that a full window needs
-    %% ~extreme_frac * window samples for. Using the configured window imposes a
-    %% brief warmup (~extreme_frac * window ticks) before P2 attributes, which is
-    %% appropriate for a detector meant to catch sustained faults. Falls back to
-    %% the actual length when the caller does not supply `window` (e.g. tests).
+    Entries = entries(Window),
+    InSeries = #{N => inbound_series(Entries, N, fun sample/3) || N <- Nodes},
+    %% P2's extreme fraction is taken over a node's own samples, so snapshots in
+    %% which an observer's row is missing don't count against it, but over at
+    %% least half the configured window, so a short window right after boot or
+    %% a worker restart can't reach the fraction on a few extreme ticks. A
+    %% snapshot without a sample counts against it when the views there put it
+    %% below the threshold, and so does a snapshot in which no other node lists
+    %% it, so that a named node that restarts is not named again from its older
+    %% samples.
+    %% P3 needs `MinSamples` samples.
     WindowDenom = max(length(Window), maps:get(window, Config, length(Window))),
+    MinSamples = max(1, (WindowDenom + 1) div 2),
     Med = #{N => median_or_zero(maps:get(N, InSeries)) || N <- Nodes},
     FracExtreme =
         #{
-            N => frac_at_least(maps:get(N, InSeries), Extreme, WindowDenom)
+            N => frac_at_least(
+                maps:get(N, InSeries),
+                Extreme,
+                max(
+                    length(maps:get(N, InSeries)) + capped_below(Entries, N, Extreme) +
+                        unlisted(Entries, N),
+                    MinSamples
+                )
+            )
          || N <- Nodes
         },
-    Flaps = #{N => flap_count(maps:get(N, InSeries), Extreme) || N <- Nodes},
-    OwnOut = #{N => own_outbound_min(Window, N, Nodes) || N <- Nodes},
-    OwnOutSeen = #{N => own_outbound_seen(Window, N, Nodes) || N <- Nodes},
+    OwnOut = #{N => own_outbound_min(Window, N, Current) || N <- Current},
+    OwnOutSeen = #{N => own_outbound_seen(Window, N, Current) || N <- Current},
 
-    %% P2/P3 use the highest-median candidate: the node the *other* observers
-    %% report as most degraded on average.
-    P2Candidate = argmax_by(Nodes, Med),
-    P2Others = [N || N <- Nodes, N =/= P2Candidate],
-    OthersMaxMed = lists:max([0.0 | [maps:get(N, Med) || N <- P2Others]]),
-    Margin = maps:get(P2Candidate, Med) - OthersMaxMed,
-    NumElevated = length([N || N <- Nodes, maps:get(N, Med) >= maps:get(elevated, Config)]),
-    P2Fire =
-        Margin >= maps:get(margin, Config) andalso
-            maps:get(P2Candidate, FracExtreme) >= maps:get(extreme_frac, Config),
+    NumElevated = length([N || N <- Current, maps:get(N, Med) >= maps:get(elevated, Config)]),
+    %% P2 and P3 are tried on each node within rounding of the highest median,
+    %% so that a tie at the top does not depend on node names. P2 is also tried
+    %% on each node that reaches the extreme fraction, whose median can sit
+    %% below another node's when its own row is missing.
+    TopMed = lists:max([maps:get(N, Med) || N <- Current]),
+    Top = lists:sort([N || N <- Current, TopMed - maps:get(N, Med) =< 1.0e-9]),
+    P2Tried = lists:umerge(Top, [
+        N
+     || N <- Current, maps:get(N, FracExtreme) >= maps:get(extreme_frac, Config)
+    ]),
+    P2 = [{T, p2_check(T, Current, Entries, Med, FracExtreme, Config)} || T <- P2Tried],
+    {P2Candidate, {P2Holds, P2Fire}} =
+        case [C || {_, {_, true}} = C <- P2] ++ [C || {_, {true, _}} = C <- P2] of
+            [First | _] -> First;
+            [] -> hd(P2)
+        end,
     ClusterWide = NumElevated >= maps:get(cluster_min_nodes, Config),
 
-    %% P3 (bidirectional): the candidate is bidirectionally degraded when its
-    %% inbound is elevated, its own outbound row shows every peer degraded, AND
-    %% its own outbound DOMINATES every other node's by a margin. The dominance
-    %% test is what keeps P3 out under uniform congestion (where every node is
-    %% roughly equally bidirectional, so none dominates -> left to the cluster-wide
-    %% test), while still attributing a real single-node fault. But dominance is
-    %% only meaningful when the *other* nodes' own gossip rows have actually
-    %% been observed AND carry at least one peer view; otherwise
-    %% own_outbound_min for those nodes reads 0.0 (an absent row, or a present
-    %% but empty one from a just-restarted node) and any elevated candidate
-    %% would trivially "dominate" that zero. Gate P3 on every other node having
-    %% a usable own row (one that yields an own-outbound value) in the window,
-    %% so the guard cannot fire under a real cluster-wide congestion event where
-    %% gossip has stalled or a peer has just restarted.
+    %% P3 (bidirectional): the candidate's inbound is elevated, its own row
+    %% shows every peer degraded, and its own outbound dominates every other
+    %% node's by a margin, which keeps P3 out under uniform congestion. An absent
+    %% or empty row reads 0.0, which any candidate dominates, so P3 waits for a
+    %% usable row from every other node.
     BidirInbound = maps:get(bidir_inbound, Config),
     BidirOutbound = maps:get(bidir_outbound, Config),
     BidirMargin = maps:get(bidir_margin, Config),
-    CandOwnOut = maps:get(P2Candidate, OwnOut),
-    OthersOwnOutMax = lists:max([0.0 | [maps:get(N, OwnOut) || N <- P2Others]]),
-    P3OthersRowsPresent = lists:all(fun(N) -> maps:get(N, OwnOutSeen) end, P2Others),
-    P3Fire =
-        maps:get(P2Candidate, Med) >= BidirInbound andalso
+    %% P3's candidate is the node in `Top` with the highest own outbound.
+    P3Candidate = argmax_by(Top, OwnOut),
+    P3Others = [N || N <- Current, N =/= P3Candidate],
+    CandOwnOut = maps:get(P3Candidate, OwnOut),
+    OthersOwnOutMax = lists:max([0.0 | [maps:get(N, OwnOut) || N <- P3Others]]),
+    P3Holds =
+        maps:get(P3Candidate, Med) >= BidirInbound andalso
             CandOwnOut >= BidirOutbound andalso
-            CandOwnOut - OthersOwnOutMax >= BidirMargin andalso
-            P3OthersRowsPresent,
+            CandOwnOut - OthersOwnOutMax >= BidirMargin,
+    %% P3 waits for `MinSamples` samples of the candidate and for a usable row
+    %% from every other node. Until then a node P3 would name is not reported
+    %% as `cluster_wide`.
+    P3Fire =
+        P3Holds andalso length(maps:get(P3Candidate, InSeries)) >= MinSamples andalso
+            lists:all(fun(N) -> maps:get(N, OwnOutSeen) end, P3Others),
 
     %% P1 (isolated flap): pick the node that flaps the most, not the one with
     %% the highest median. An intermittent low-duty-cycle fault has near-zero
     %% median (spikes to ~1.0 during bursts, decays to ~0.0 between them), so
     %% choosing by median would not name it and its flaps would go uncounted. P1
     %% therefore chooses its own candidate independently of P2/P3.
-    P1Candidate = argmax_by(Nodes, Flaps),
-    P1Others = [N || N <- Nodes, N =/= P1Candidate],
+    %% P1's candidate leaves out samples that rest on a row that sees every peer
+    %% at or above `extreme`, so that P1 doesn't name a node from one other
+    %% observer. The other nodes are judged on every view.
+    P1Sampler = p1_sampler(Extreme),
+    P1Flaps = #{N => flap_count(inbound_series(Entries, N, P1Sampler), Extreme) || N <- Current},
+    P1Candidate = argmax_by(Current, P1Flaps),
+    P1Others = [N || N <- Current, N =/= P1Candidate],
     Pristine = maps:get(pristine, Config),
     FlapMin = maps:get(flap_min, Config),
-    %% Others must be quiet on BOTH signals for P1 to attribute: elevated
-    %% median or their own flapping would make this a cluster-level condition,
-    %% not an isolated fault.
+    %% The other nodes must be quiet for P1 to attribute. Their median is taken
+    %% from the snapshot before the candidate's oldest crossing onwards, so quiet
+    %% history from before that does not dilute it, none of their samples there
+    %% may reach the extreme threshold, and they must flap fewer than `flap_min`
+    %% times over the whole window.
+    P1Span = lists:sublist(Entries, crossing_span(Entries, P1Candidate, Extreme, P1Sampler)),
+    OthersSampler = peer_sampler(P1Candidate),
     P1OthersPristine = lists:all(
         fun(N) ->
-            maps:get(N, Med) < Pristine andalso
-                maps:get(N, Flaps) < FlapMin
+            Series = without_departures(P1Span, N, OthersSampler, Extreme),
+            median_or_zero(Series) < Pristine andalso
+                lists:all(fun(V) -> V < Extreme end, Series) andalso
+                flap_count(without_departures(Entries, N, OthersSampler, Extreme), Extreme) <
+                    FlapMin
         end,
         P1Others
     ),
-    P1Fire = P1OthersPristine andalso maps:get(P1Candidate, Flaps) >= FlapMin,
+    P1Fire = P1OthersPristine andalso maps:get(P1Candidate, P1Flaps) >= FlapMin,
 
     %% Verdict and confidence are tied together: each firing path publishes its
     %% own candidate and its own confidence, so a suspect's confidence always
     %% describes the path that actually attributed it. When nothing fires we
     %% report cluster_wide (if applicable) or clean, with no suspect.
-    {Verdict, CandConf} =
+    {Verdict, CandConf, Path} =
         if
             P2Fire ->
-                {{suspect, P2Candidate}, maps:get(P2Candidate, FracExtreme)};
+                {{suspect, P2Candidate}, maps:get(P2Candidate, FracExtreme), p2};
             P3Fire ->
-                {{suspect, P2Candidate}, CandOwnOut};
-            ClusterWide ->
-                {cluster_wide, 0.0};
-            P1Fire ->
-                {{suspect, P1Candidate}, min(1.0, maps:get(P1Candidate, Flaps) / (2 * FlapMin))};
+                {{suspect, P3Candidate}, CandOwnOut, p3};
+            ClusterWide andalso not (P2Holds orelse P3Holds) ->
+                {cluster_wide, 0.0, none};
+            P1Fire andalso (not P2Holds orelse P1Candidate =:= P2Candidate) andalso
+                (not P3Holds orelse P1Candidate =:= P3Candidate) ->
+                {
+                    {suspect, P1Candidate},
+                    min(1.0, maps:get(P1Candidate, P1Flaps) / (2 * FlapMin)),
+                    p1
+                };
             true ->
-                {clean, 0.0}
+                {clean, 0.0, none}
         end,
 
     Scores =
@@ -238,7 +284,7 @@ analyze(Config, Window, Nodes) ->
             }
          || N <- Nodes
         },
-    #{verdict => Verdict, scores => Scores}.
+    #{verdict => Verdict, scores => Scores, path => Path}.
 
 %% The candidate confidence applies only to the attributed suspect; every other
 %% node reads 0.0. Derived from the verdict, like suspected_for/2, so the two
@@ -252,25 +298,172 @@ suspected_for(_, _) -> 0.
 empty_scores(Nodes) ->
     #{N => #{inbound => 0.0, confidence => 0.0, suspected => 0} || N <- Nodes}.
 
-%% A node's inbound score at one snapshot is the median of the other nodes'
-%% views of it. Absent views are skipped; a snapshot with no observers of N
-%% contributes nothing to N's series.
--spec snapshot_inbound(snapshot(), node()) -> none | {ok, float()}.
-snapshot_inbound(Snapshot, N) ->
-    Vals = [
-        maps:get(N, View)
-     || {Observer, View} <- maps:to_list(Snapshot),
+entries(Window) ->
+    [{views_needed(snapshot_nodes(Snapshot)), Snapshot} || Snapshot <- Window].
+
+strip(Snapshot, Present) ->
+    #{
+        O => maps:filter(fun(N, _) -> maps:get(N, Present, false) end, View)
+     || O := View <- Snapshot,
+        maps:get(O, Present, false)
+    }.
+
+%% A sample needs the views of a majority of the other nodes, and at least two.
+views_needed(Nodes) ->
+    max(2, (length(Nodes) - 1) div 2 + 1).
+
+snapshot_nodes(Snapshot) ->
+    lists:usort(lists:append([[Observer | maps:keys(View)] || Observer := View <- Snapshot])).
+
+views_of(Snapshot, N) ->
+    [
+        {Observer, maps:get(N, View)}
+     || Observer := View <- Snapshot,
         Observer =/= N,
         is_map(View),
         maps:is_key(N, View)
-    ],
-    case Vals of
-        [] -> none;
-        _ -> {ok, median(Vals)}
+    ].
+
+kth_highest(K, Vals) ->
+    float(lists:nth(K, lists:sort(fun erlang:'>='/2, Vals))).
+
+%% A node's inbound sample at one snapshot is the highest probability that Need
+%% other nodes all report for it, the Need-th highest of their views. So fewer
+%% than Need observers can't raise it, and a faulty node that sees its peers as
+%% degraded can't lift them on its own. A snapshot with fewer than Need views of
+%% N contributes nothing to N's series.
+-spec sample(pos_integer(), snapshot(), node()) -> none | {ok, float()}.
+sample(Need, Snapshot, N) ->
+    Vals = [V || {_, V} <- views_of(Snapshot, N)],
+    case length(Vals) >= Need of
+        true -> {ok, kth_highest(Need, Vals)};
+        false -> none
     end.
 
-inbound_series(Window, N) ->
-    [M || Snapshot <- Window, {ok, M} <- [snapshot_inbound(Snapshot, N)]].
+%% Whether P2 holds for T on its margin and extreme fraction, and whether it
+%% fires, which also needs every other node's score to be known. In a snapshot
+%% that lists T, where T's row is missing or empty, or lacks a peer that has a
+%% row, the peer's sample is taken from the other views alone. That is at least
+%% the sample T's view would give, so it can't widen the margin.
+p2_check(T, Nodes, Entries, Med, FracExtreme, Config) ->
+    Others = [N || N <- Nodes, N =/= T],
+    Series = #{N => inbound_series(Entries, N, peer_sampler(T)) || N <- Others},
+    OthersMax = lists:max([0.0 | [median_or_zero(S) || S <- maps:values(Series)]]),
+    Holds =
+        maps:get(T, Med) - OthersMax >= maps:get(margin, Config) andalso
+            maps:get(T, FracExtreme) >= maps:get(extreme_frac, Config),
+    Known = lists:all(fun(N) -> maps:get(N, Series) =/= [] end, Others),
+    {Holds, Holds andalso Known}.
+
+peer_sampler(Candidate) ->
+    fun(Need, Snapshot, N) ->
+        View = maps:get(Candidate, Snapshot, #{}),
+        Stands =
+            map_size(View) > 0 andalso (is_map_key(N, View) orelse not is_map_key(N, Snapshot)),
+        case Stands orelse not lists:member(Candidate, snapshot_nodes(Snapshot)) of
+            true ->
+                sample(Need, Snapshot, N);
+            false ->
+                K = Need - 1,
+                Vals = [V || {_, V} <- views_of(Snapshot, N)],
+                case length(Vals) >= K of
+                    true -> {ok, kth_highest(K, Vals)};
+                    false -> none
+                end
+        end
+    end.
+
+%% P1 keeps a sample only when it doesn't rest on a row that sees every peer at
+%% or above `extreme`, so P1's series is part of the full one.
+p1_sampler(Extreme) ->
+    fun(Need, Snapshot, N) ->
+        case sample(Need, Snapshot, N) of
+            {ok, M} ->
+                Backing = [
+                    O
+                 || {O, V} <- views_of(Snapshot, N),
+                    V >= M,
+                    not saturated(maps:get(O, Snapshot), Extreme)
+                ],
+                case length(Backing) >= Need of
+                    true -> {ok, M};
+                    false -> none
+                end;
+            none ->
+                none
+        end
+    end.
+
+saturated(View, Extreme) ->
+    is_map(View) andalso map_size(View) > 0 andalso
+        lists:all(fun(V) -> V >= Extreme end, maps:values(View)).
+
+%% The number of snapshots with no sample of N in which the views there are
+%% enough to show that its sample would be below Threshold, whatever the
+%% missing views are.
+capped_below(Entries, N, Threshold) ->
+    length([
+        Snapshot
+     || {Need, Snapshot} <- Entries,
+        sample(Need, Snapshot, N) =:= none,
+        begin
+            Vals = [V || {_, V} <- views_of(Snapshot, N)],
+            K = Need - (max(Need, length(snapshot_nodes(Snapshot)) - 1) - length(Vals)),
+            K >= 1 andalso length(Vals) >= K andalso kth_highest(K, Vals) < Threshold
+        end
+    ]).
+
+inbound_series(Entries, N, Sampler) ->
+    [M || {Need, Snapshot} <- Entries, {ok, M} <- [Sampler(Need, Snapshot, N)]].
+
+unlisted(Entries, N) ->
+    length([S || {_, S} <- Entries, views_of(S, N) =:= []]).
+
+%% N's series without the samples at or above Threshold right before it left
+%% every row, as its peers see a stopping node until `nodedown`.
+without_departures(Entries, N, Sampler, Threshold) ->
+    {Series, _} = lists:foldl(
+        fun({Need, Snapshot}, {Acc, Leaving}) ->
+            case lists:member(N, snapshot_nodes(Snapshot)) of
+                false ->
+                    {Acc, true};
+                true ->
+                    case Sampler(Need, Snapshot, N) of
+                        {ok, M} when Leaving, M >= Threshold -> {Acc, true};
+                        {ok, M} -> {[M | Acc], false};
+                        none -> {Acc, Leaving}
+                    end
+            end
+        end,
+        {[], false},
+        Entries
+    ),
+    lists:reverse(Series).
+
+%% The number of newest snapshots that hold all of N's upward crossings of
+%% Threshold, each with the sample it crossed from, or the whole window when N
+%% never crosses it.
+crossing_span(Entries, N, Threshold, Sampler) ->
+    Indexed = [
+        {I, M}
+     || {I, {Need, Snapshot}} <- lists:enumerate(Entries), {ok, M} <- [Sampler(Need, Snapshot, N)]
+    ],
+    Crossings =
+        case Indexed of
+            [] ->
+                [];
+            _ ->
+                [
+                    J
+                 || {{_, Newer}, {J, Older}} <- lists:zip(lists:droplast(Indexed), tl(Indexed)),
+                    Older < Threshold,
+                    Newer >= Threshold
+                ]
+        end,
+    case Crossings of
+        [] -> length(Entries);
+        _ -> lists:max(Crossings)
+    end.
 
 %% Median of a precomputed inbound series, or 0.0 when the node was never
 %% observed in the window.
@@ -325,12 +518,8 @@ median(List) ->
         0 -> (lists:nth(N div 2, Sorted) + lists:nth((N div 2) + 1, Sorted)) / 2
     end.
 
-%% Fraction of the window (by Denom) in which a node's inbound score is at or
-%% above Threshold. Denom is the configured window size, not the number of
-%% samples in the series, so (a) a peer seen in only a handful of snapshots
-%% cannot reach a high fraction on a couple of samples, and (b) a still-filling
-%% window right after boot cannot reach the fraction on a couple of extreme
-%% ticks either -- both require ~Denom*frac genuine extreme samples.
+%% The number of samples at or above Threshold, over Denom, which the caller
+%% keeps at or above the number of samples.
 -spec frac_at_least([float()], number(), pos_integer()) -> float().
 frac_at_least(Series, Threshold, Denom) ->
     Elevated = [V || V <- Series, V >= Threshold],
