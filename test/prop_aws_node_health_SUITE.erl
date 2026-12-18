@@ -67,6 +67,45 @@ gen_window(Nodes) ->
 matrix() ->
     ?LET(Nodes, node_set(), ?LET(Window, gen_window(Nodes), {Nodes, Window})).
 
+%% rmq0 is seen high by most observers, for the whole window or in bursts, and
+%% sees its peers high itself in some windows. Some rows are missing, so the
+%% scorer names a suspect in many windows.
+faulty_matrix() ->
+    ?LET(
+        {Nodes0, Len, Mode, Bidir},
+        {node_set(), integer(1, 30), oneof([sustained, bursts]), boolean()},
+        begin
+            Nodes = [rmq0, rmq1, rmq2 | lists:nthtail(min(3, length(Nodes0)), Nodes0)],
+            ?LET(Window, vector(Len, faulty_snapshot(Nodes, Mode, Bidir)), {Nodes, Window})
+        end
+    ).
+
+faulty_snapshot([Faulty | _] = Nodes, Mode, Bidir) ->
+    ?LET(
+        {Burst, Rows},
+        {
+            case Mode of
+                sustained -> true;
+                bursts -> boolean()
+            end,
+            [{O, frequency([{1, absent}, {6, present}])} || O <- Nodes]
+        },
+        ?LET(
+            Views,
+            [
+                {O, [
+                    {P, faulty_prob(P =:= Faulty orelse (Bidir andalso O =:= Faulty), Burst)}
+                 || P <- Nodes, P =/= O
+                ]}
+             || {O, present} <- Rows
+            ],
+            maps:from_list([{O, maps:from_list(V)} || {O, V} <- Views])
+        )
+    ).
+
+faulty_prob(true, true) -> frequency([{5, float(0.9, 1.0)}, {1, prob()}]);
+faulty_prob(_, _) -> frequency([{5, float(0.0, 0.05)}, {1, prob()}]).
+
 %% A fully symmetric window: every present observer sees every peer at the same
 %% constant probability, repeated for the whole window. No node dominates, so no
 %% single node may be attributed.
@@ -126,7 +165,7 @@ prop_verdict_scores_consistent(_Config) ->
         fun() ->
             ?FORALL(
                 {_Nodes, Window},
-                matrix(),
+                oneof([matrix(), faulty_matrix()]),
                 begin
                     #{verdict := V, scores := S} = aws_node_health:analyze(#{}, Window),
                     Suspect = suspect_of(V),
