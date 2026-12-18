@@ -4,16 +4,16 @@ How the node-health detector is tested, at two levels: automated suites that pin
 
 ## Automated tests
 
-- `test/aws_node_health_tests.erl` (eunit) - the pure scorer against captured probability fixtures and synthetic windows: every path (P1, P2, P3), the cluster-wide guard, hysteresis, the sub-three-node guard, and the continuous-loss onset-to-sustained hand-off. Each hand-off case asserts the path-specific confidence value (P2's extreme fraction, P1's flap ratio), which fingerprints the attributing path through the public result even though `analyze/2` does not return it
+- `test/aws_node_health_tests.erl` (eunit) - the captured probability fixtures replayed through the worker, with the published verdicts recorded per phase, including the ticks where a fault is not named and where a healthy node is. `run2/0` and `run3/0` replay at three ticks per snapshot, a rate recovered from `aten`'s sample counts, and the other captures at one. Also the pure scorer against synthetic windows: every path (P1, P2, P3), P2's extreme-fraction boundary, the cluster-wide guard, the sub-three-node guard, and the continuous-loss onset-to-sustained hand-off. Each hand-off case asserts the path-specific confidence value (P2's extreme fraction, P1's flap ratio), which fingerprints the attributing path through the public result even though `analyze/2` does not return it
 - `test/prop_aws_node_health_SUITE.erl` (property-based) - invariants over randomly generated matrices: the scorer never crashes, verdict and scores never disagree, a symmetric matrix is never attributed, and below three nodes the verdict is `clean`
-- `test/aws_node_health_worker_tests.erl`, `test/aws_node_health_metrics_tests.erl`, `test/aws_node_health_config_tests.erl` (eunit) - row validation and stale-row pruning, the collector's sample builders, and the config reads and bounds
+- `test/aws_node_health_worker_tests.erl`, `test/aws_node_health_metrics_tests.erl`, `test/aws_node_health_config_tests.erl` (eunit) - row validation and stale-row pruning, the `confirm_ticks` and `clear_ticks` hysteresis, a rolling restart that restarts each of the observer's two peers once and a replaced node, gossip to peers and a raising `peers_fun`, a silent `aten_sink`, the warmup before P2 can attribute, the collector's sample builders, and the config reads and bounds
 - `test/aws_node_health_SUITE.erl` (Common Test) - boots a real broker, lets `aws_sup` start the worker and register the collector from config, and drives the verdict paths by injecting synthetic peer rows through the worker's public API, then reads the `rabbitmq_aws_node_health_*` families through the real Prometheus text format
 
 Run them as described in `AGENTS.md`, for example `make eunit` for the unit suites, `make ct-prop_aws_node_health` for the property suite, or `make ct-aws_node_health` for the integration suite.
 
 ## In-vivo validation
 
-The automated tests feed the scorer synthetic windows. The in-vivo procedure validates the two assumptions those windows encode, on a real cluster: that a continuous packet-loss fault flaps the failure-detector probability at onset and then pins it high (rather than re-normalising downward), and that the paths fire as designed end to end. It also confirms that a degraded node stays attributed for the duration of the fault, with no healthy node ever misattributed.
+The scorer tests use synthetic windows, and the replay tests use captured ones. The in-vivo procedure validates the two assumptions the synthetic windows encode, on a real cluster: that a continuous packet-loss fault flaps the failure-detector probability at onset and then pins it high (rather than re-normalising downward), and that the paths fire as designed end to end. It also confirms that a degraded node stays attributed for the duration of the fault, with no healthy node misattributed in those runs.
 
 ### Recovering the firing path
 
@@ -149,4 +149,4 @@ A continuous 50% egress-loss fault on a three-node cluster, observed with the dr
 - P3 never fired for this egress-only fault: the degraded node still saw its peers normally, so its own-outbound minimum stayed near zero
 - No healthy node was attributed at any point, and the verdict returned to `clean` after the fault was removed and the window flushed
 
-The onset-via-P1 and sustained-via-P2 behaviours are pinned as regression guards in `test/aws_node_health_tests.erl` (`continuous_loss_onset_is_attributed_via_p1_test` and `sustained_egress_fault_is_held_via_p2_without_flaps_test`).
+The onset-via-P1 and sustained-via-P2 behaviours are pinned as regression guards in `test/aws_node_health_tests.erl` (`continuous_loss_onset_is_attributed_via_p1_test/0` and `sustained_egress_fault_is_held_via_p2_without_flaps_test/0`).

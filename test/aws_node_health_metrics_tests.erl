@@ -44,8 +44,8 @@ congested_sample_test() ->
     ?assertEqual([{[], 0}], aws_node_health_metrics:congested_sample(clean)),
     ?assertEqual([{[], 0}], aws_node_health_metrics:congested_sample({suspect, rmq0})).
 
-%% Self is excluded from the suspected/confidence gauges so a node never reports
-%% itself as a suspected-down peer and the peer domain matches probability.
+%% Self is excluded from the suspected and confidence gauges so a node never
+%% reports itself as a suspected-down peer.
 samples_exclude_self_test() ->
     Scores = #{
         rmq0 => #{suspected => 1, confidence => 0.9, inbound => 1.0},

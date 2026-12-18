@@ -138,7 +138,7 @@ analyze(Config, Window, Nodes) ->
     %% window is short; dividing by its length would let a couple of extreme ticks
     %% clear the "extreme for most of the window" bar that a full window needs
     %% ~extreme_frac * window samples for. Using the configured window imposes a
-    %% brief warmup (the window must fill) before P2/P3 attribute, which is
+    %% brief warmup (~extreme_frac * window ticks) before P2 attributes, which is
     %% appropriate for a detector meant to catch sustained faults. Falls back to
     %% the actual length when the caller does not supply `window` (e.g. tests).
     WindowDenom = max(length(Window), maps:get(window, Config, length(Window))),

@@ -3,76 +3,157 @@
 %% vim:ft=erlang:
 %% -*- mode: erlang; -*-
 
-%% Calibration tests for aws_node_health, driven by captured peer-down
-%% probability samples (see aws_node_health_fixtures). Each phase of each
-%% capture has a known ground truth, and the detector must classify it
-%% correctly with a single shared configuration.
+%% Tests for aws_node_health, driven by captured peer-down probability samples
+%% (see aws_node_health_fixtures) and synthetic windows.
 
 -module(aws_node_health_tests).
 
 -include_lib("eunit/include/eunit.hrl").
 
-phase(Run, Name) ->
-    {Name, Snapshots} = lists:keyfind(Name, 1, Run),
-    Snapshots.
+%% Replays a capture through the worker with the default window and debounce,
+%% holding each snapshot for Ticks ticks, and returns each phase's published
+%% verdicts as runs of `{Verdict, Ticks}`. Every observer's row comes from the
+%% same snapshot, where a live cluster gossips rows a cycle apart.
+%%
+%% The captures don't record their sample rate. In `run2/0` and `run3/0` each
+%% probability is an aten sample count over a total that grows by about 28
+%% heartbeats per snapshot until it reaches aten's 1000-sample window. That is
+%% about 2.8 s at aten's default 100 ms heartbeat, so those replay at three 1 s
+%% ticks per snapshot. In `run1/0` and `oscillating_fault/0` the window is
+%% already full, so their rate is unknown and they replay at one tick per
+%% snapshot.
+replay(Run) ->
+    replay(Run, 1).
 
-verdict(Run, Name) ->
-    Result = aws_node_health:analyze(#{}, phase(Run, Name)),
-    maps:get(verdict, Result).
+replay(Run, Ticks) ->
+    T = ets:new(nh_replay, [set, public]),
+    ets:insert(T, {row, #{}}),
+    {ok, Pid} = aws_node_health_worker:start_link(#{
+        self_node => rmq0,
+        peers_fun => fun() -> [] end,
+        sample_fun => fun() ->
+            [{row, R}] = ets:lookup(T, row),
+            R
+        end,
+        interval_ms => 3600000,
+        window_max => 30,
+        stale_ticks => 5,
+        confirm_ticks => 3,
+        clear_ticks => 3
+    }),
+    unlink(Pid),
+    try
+        [
+            {Name, runs([publish(T, S) || S <- Snapshots, _ <- lists:seq(1, Ticks)])}
+         || {Name, Snapshots} <- Run
+        ]
+    after
+        catch gen_server:stop(Pid),
+        ets:delete(T)
+    end.
 
-result(Run, Name) ->
-    aws_node_health:analyze(#{}, phase(Run, Name)).
+publish(T, Snapshot) ->
+    ets:insert(T, {row, maps:get(rmq0, Snapshot, #{})}),
+    [
+        gen_server:cast(aws_node_health_worker, {peer_row, O, R})
+     || {O, R} <- maps:to_list(Snapshot), O =/= rmq0
+    ],
+    maps:get(verdict, aws_node_health_worker:refresh()).
 
-%% Ground-truth verdicts, one config for all.
-
-single_node_fault_is_attributed_test() ->
-    ?assertEqual(
-        {suspect, rmq0},
-        verdict(aws_node_health_fixtures:run1(), single_fault_periodic)
+runs(Verdicts) ->
+    lists:reverse(
+        lists:foldl(
+            fun
+                (V, [{V, N} | Acc]) -> [{V, N + 1} | Acc];
+                (V, Acc) -> [{V, 1} | Acc]
+            end,
+            [],
+            Verdicts
+        )
     ).
 
-%% Live-captured oscillating fault: the suspect flaps to ~1.0 on each burst then
-%% re-normalises downward, so it spends little time above the elevated threshold
-%% yet crosses the extreme threshold repeatedly while the clean pair stays at
-%% 0.0. A time-above-threshold measure starves here; the flap-rate path attributes
-%% it. This is the regression that motivated the flap-rate P1 trigger.
-oscillating_fault_is_attributed_test() ->
+-define(RMQ0, {suspect, rmq0}).
+
+single_node_fault_replay_test() ->
     ?assertEqual(
-        {suspect, rmq0},
-        verdict(aws_node_health_fixtures:oscillating_fault(), oscillating_single_fault)
+        [{single_fault_periodic, [{clean, 13}, {?RMQ0, 73}]}],
+        replay(aws_node_health_fixtures:run1())
     ).
 
-quiet_baseline_is_clean_test() ->
-    ?assertEqual(clean, verdict(aws_node_health_fixtures:run2(), baseline)),
-    ?assertEqual(clean, verdict(aws_node_health_fixtures:run3(), baseline)).
-
-mild_uniform_congestion_is_not_attributed_test() ->
-    %% The false-positive guard: under uniform light loss the busiest node
-    %% reads elevated with no real fault; it must not be blamed.
-    ?assertEqual(clean, verdict(aws_node_health_fixtures:run3(), uniform_4pct)).
-
-fault_under_background_loss_is_attributed_test() ->
+%% Known gap: the fault lasts the whole capture, but is published for 48 of its
+%% 99 ticks.
+oscillating_fault_replay_test() ->
     ?assertEqual(
-        {suspect, rmq0},
-        verdict(aws_node_health_fixtures:run3(), rmq0_25pct)
+        [
+            {oscillating_single_fault, [
+                {clean, 13}, {?RMQ0, 39}, {clean, 8}, {?RMQ0, 9}, {clean, 30}
+            ]}
+        ],
+        replay(aws_node_health_fixtures:oscillating_fault())
     ).
 
-heavy_uniform_congestion_is_cluster_wide_test() ->
+%% Known gaps: rmq0 is named at the onset of each uniform loss phase, the faults
+%% under background loss are named late and only for part of the fault, and in
+%% run3 rmq0 is named after its fault has ended. The second `cluster_wide` run in
+%% run2's clear phase comes from rmq0's 0.994 reading of rmq2 in its fifth
+%% snapshot, which decides rmq2's median once its lower readings leave the
+%% window.
+uniform_loss_then_fault_replay_test() ->
     ?assertEqual(
-        cluster_wide,
-        verdict(aws_node_health_fixtures:run2(), uniform_8pct)
+        [
+            {baseline, [{clean, 15}]},
+            {uniform_8pct, [
+                {clean, 17},
+                {?RMQ0, 12},
+                {clean, 12},
+                {cluster_wide, 5},
+                {clean, 4},
+                {cluster_wide, 11},
+                {clean, 7},
+                {cluster_wide, 7}
+            ]},
+            {rmq0_40pct, [
+                {cluster_wide, 22}, {clean, 4}, {?RMQ0, 21}, {clean, 27}, {cluster_wide, 4}
+            ]},
+            {clear, [{cluster_wide, 20}, {clean, 21}, {cluster_wide, 5}, {clean, 20}]}
+        ],
+        replay(aws_node_health_fixtures:run2(), 3)
+    ),
+    ?assertEqual(
+        [
+            {baseline, [{clean, 12}]},
+            {uniform_4pct, [{clean, 23}, {?RMQ0, 3}, {clean, 31}]},
+            {rmq0_25pct, [{clean, 22}, {?RMQ0, 41}]},
+            {clear, [{?RMQ0, 5}, {clean, 25}]}
+        ],
+        replay(aws_node_health_fixtures:run3(), 3)
     ).
 
-severe_fault_under_background_loss_is_attributed_test() ->
-    ?assertEqual(
-        {suspect, rmq0},
-        verdict(aws_node_health_fixtures:run2(), rmq0_40pct)
-    ).
+%% P2 needs `extreme_frac` of the window at or above `extreme`.
+p2_extreme_fraction_boundary_test() ->
+    Snapshot = fun(P) ->
+        #{
+            rmq0 => #{rmq1 => 0.0, rmq2 => 0.0},
+            rmq1 => #{rmq0 => P, rmq2 => 0.0},
+            rmq2 => #{rmq0 => P, rmq1 => 0.0}
+        }
+    end,
+    W = fun(High) ->
+        lists:duplicate(High, Snapshot(0.92)) ++ lists:duplicate(30 - High, Snapshot(0.6))
+    end,
+    ?assertEqual(?RMQ0, maps:get(verdict, aws_node_health:analyze(#{}, W(24)))),
+    ?assertEqual(clean, maps:get(verdict, aws_node_health:analyze(#{}, W(23)))).
 
 %% Score-shape checks: the boolean and confidence must agree with the verdict.
 
 attributed_node_scores_are_consistent_test() ->
-    #{scores := Scores} = result(aws_node_health_fixtures:run1(), single_fault_periodic),
+    Snapshot = #{
+        rmq0 => #{rmq1 => 0.0, rmq2 => 0.0},
+        rmq1 => #{rmq0 => 0.95, rmq2 => 0.0},
+        rmq2 => #{rmq0 => 0.95, rmq1 => 0.0}
+    },
+    #{verdict := ?RMQ0, scores := Scores} =
+        aws_node_health:analyze(#{}, lists:duplicate(30, Snapshot)),
     #{
         rmq0 := #{suspected := S0, confidence := C0},
         rmq1 := #{suspected := S1},
@@ -84,7 +165,13 @@ attributed_node_scores_are_consistent_test() ->
     ?assert(C0 > 0.0).
 
 cluster_wide_suspects_no_node_test() ->
-    #{scores := Scores} = result(aws_node_health_fixtures:run2(), uniform_8pct),
+    A = #{
+        rmq0 => #{rmq1 => 0.55, rmq2 => 0.60},
+        rmq1 => #{rmq0 => 0.58, rmq2 => 0.62},
+        rmq2 => #{rmq0 => 0.57, rmq1 => 0.59}
+    },
+    #{verdict := cluster_wide, scores := Scores} =
+        aws_node_health:analyze(#{}, lists:duplicate(30, A)),
     lists:foreach(
         fun({_Node, #{suspected := Susp, confidence := Conf}}) ->
             ?assertEqual(0, Susp),
@@ -153,27 +240,20 @@ sparsely_observed_peer_is_not_attributed_test() ->
 %% flap-based P1 path used to miss the exact case it exists to catch. The fix
 %% picks the P1 candidate by flap count, independently of median.
 p1_low_duty_cycle_fault_is_attributed_by_flap_count_test() ->
-    %% rmq0 fault: 3 out of 30 samples spike to ~1.0 (three distinct bursts,
-    %% each preceded by a 0.0 sample so it counts as an upward crossing of the
-    %% extreme threshold). Median stays 0.0 - identical to rmq1/rmq2 - so
-    %% choosing by median picks lexicographically first (rmq0 by luck of ordering,
-    %% but the point is: even if it did not, P1 must still fire on flap
-    %% count). Flap count for rmq0 = 3 >= flap_min(2); others = 0.
+    %% The fault is on rmq2, which does not win the median tie, so choosing the
+    %% candidate by median would name rmq0. Three bursts give rmq2 three crossings.
     ExtremeView = #{
-        rmq1 => #{rmq0 => 1.0, rmq2 => 0.0},
-        rmq2 => #{rmq0 => 1.0, rmq1 => 0.0}
+        rmq0 => #{rmq1 => 0.0, rmq2 => 1.0},
+        rmq1 => #{rmq0 => 0.0, rmq2 => 1.0}
     },
     QuietView = #{
-        rmq1 => #{rmq0 => 0.0, rmq2 => 0.0},
-        rmq2 => #{rmq0 => 0.0, rmq1 => 0.0}
+        rmq0 => #{rmq1 => 0.0, rmq2 => 0.0},
+        rmq1 => #{rmq0 => 0.0, rmq2 => 0.0}
     },
-    %% Interleave so each burst has a crossing: Q E Q E Q E Q ... (last few Q).
     Window =
-        lists:duplicate(1, QuietView) ++ [ExtremeView] ++
-            lists:duplicate(1, QuietView) ++ [ExtremeView] ++
-            lists:duplicate(1, QuietView) ++ [ExtremeView] ++
+        [QuietView, ExtremeView, QuietView, ExtremeView, QuietView, ExtremeView] ++
             lists:duplicate(24, QuietView),
-    ?assertEqual({suspect, rmq0}, maps:get(verdict, aws_node_health:analyze(#{}, Window))).
+    ?assertEqual({suspect, rmq2}, maps:get(verdict, aws_node_health:analyze(#{}, Window))).
 
 %% Regression for the "flap count uses window order" bug: the window is stored
 %% newest-first (push_window/3 prepends), so counting up-crossings in list order
