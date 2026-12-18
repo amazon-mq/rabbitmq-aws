@@ -125,8 +125,7 @@ baseline_clean(Config) ->
 %% Two independent observers seeing one node extreme -> that node is the
 %% attributed suspect (P2: extreme for the whole window and dominating).
 injected_suspect_via_p2(Config) ->
-    cast_row(Config, ?OBS_A, #{?OBS_B => 0.0, ?FAULTY => 1.0}),
-    cast_row(Config, ?OBS_B, #{?OBS_A => 0.0, ?FAULTY => 1.0}),
+    cast_faulty_rows(Config),
     %% A cycle between the casts and the checked `refresh/0` must not prune
     %% the rows.
     _ = refresh(Config),
@@ -147,8 +146,7 @@ injected_cluster_wide(Config) ->
 %% the real prometheus text format, and none of the pre-rename names.
 renamed_families_render(Config) ->
     %% Drive a suspect first so the suspected/confidence families carry samples.
-    cast_row(Config, ?OBS_A, #{?OBS_B => 0.0, ?FAULTY => 1.0}),
-    cast_row(Config, ?OBS_B, #{?OBS_A => 0.0, ?FAULTY => 1.0}),
+    cast_faulty_rows(Config),
     _ = refresh(Config),
     Text = iolist_to_binary(rpc(Config, prometheus_text_format, format, [])),
     [
@@ -196,6 +194,12 @@ rpc(Config, M, F, A) ->
 %% place when refresh/0 runs its cycle.
 cast_row(Config, Observer, View) ->
     ok = rpc(Config, gen_server, cast, [aws_node_health_worker, {peer_row, Observer, View}]).
+
+%% The observers also report the broker, whose score would otherwise be unknown.
+cast_faulty_rows(Config) ->
+    Broker = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
+    cast_row(Config, ?OBS_A, #{Broker => 0.0, ?OBS_B => 0.0, ?FAULTY => 1.0}),
+    cast_row(Config, ?OBS_B, #{Broker => 0.0, ?OBS_A => 0.0, ?FAULTY => 1.0}).
 
 refresh(Config) ->
     rpc(Config, aws_node_health_worker, refresh, []).
