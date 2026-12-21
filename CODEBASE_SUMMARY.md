@@ -15,8 +15,10 @@ The `rabbitmq-aws` plugin enables RabbitMQ to fetch sensitive configuration data
 aws_app (OTP Application)
   └── aws_sup (Supervisor; children are per-feature and toggle-gated)
         ├── aws_auth_validate_semaphore   (when aws.auth_validation.enabled)
-        └── aws_node_health_sup           (when aws.node_health.enabled)
-              └── aws_node_health_worker
+        └── aws_node_health_sup_sup       (when aws.node_health.enabled)
+              ├── aws_node_health_restarter
+              └── aws_node_health_sup       (temporary, started by the restarter)
+                    └── aws_node_health_worker
   └── aws_arn_config (Boot Step Handler)
 ```
 
@@ -152,10 +154,13 @@ Attribute a partially-degraded cluster node from the node failure detector's per
 **Purpose:** Pure scorer. Given a window of observer-by-peer probability snapshots, returns a verdict (`clean` | `{suspect, Node}` | `cluster_wide`) plus per-node `inbound`/`confidence`/`suspected` scores. Three-path decision, evaluated P2 then P3 then the cluster-wide guard then P1: a sustained-extreme path (P2, for continuous faults that pin the probability high), a bidirectional path (P3, for a masked fault under cluster-wide congestion - the candidate's own outbound row must show every peer degraded and dominate the other nodes' by a margin, and every other node must have a usable (present and non-empty) own gossip row), and a flap-rate path (P1, for oscillating/intermittent faults - candidate is the node with the most extreme-crossing flaps, others must be pristine on both median and flap count). Attribution runs only with three or more observed nodes; below that, returns `clean`. No side effects; tested against captured probability fixtures and example-based cases, plus property-based invariants (`prop_aws_node_health_SUITE`: never crashes, verdict and scores never contradict, a symmetric matrix is never attributed, below three nodes is clean).
 
 #### `aws_node_health_worker.erl`
-**Purpose:** `gen_server` that each tick samples the local per-peer probabilities (`aten_sink:get_failure_probabilities/0`), gossips its row to the other cluster members, evicts stale rows from both the per-tick snapshot and its persistent state (so node names that never return, e.g. after an ASG instance replacement, do not accumulate), maintains the rolling window, and recomputes the verdict via `aws_node_health`. Applies hysteresis (debounce) so the published `suspected` flag flips only after a suspect has held for `confirm_ticks` consecutive cycles and clears after `clear_ticks` cycles; the `cluster_wide` verdict is debounced independently with the same thresholds (a confirmed single-node suspect takes precedence), holding the debounced result for the collector to read at scrape time. The cycle path is defensive against the degraded-cluster conditions it observes: the sampling call is bounded in a monitored short-lived process, the peer-list read is wrapped so a metadata-store exception cannot crash the cycle, a gossip send to a peer whose distribution buffer is full is moved to a separate process so it cannot suspend the worker, and gossiped rows whose keys are not node names or whose values are not probabilities in [0,1] are rejected before they reach the scorer. Sampler, peer list, and local node are injectable for testing.
+**Purpose:** `gen_server` that each tick samples the local per-peer probabilities (`aten_sink:get_failure_probabilities/0`), gossips its row to the other cluster members, evicts stale rows from both the per-tick snapshot and its persistent state (so node names that never return, e.g. after an ASG instance replacement, do not accumulate), maintains the rolling window, and recomputes the verdict via `aws_node_health`. Applies hysteresis (debounce) so the published `suspected` flag flips only after a suspect has held for `confirm_ticks` consecutive cycles and clears after `clear_ticks` cycles; the `cluster_wide` verdict is debounced independently with the same thresholds (a confirmed single-node suspect takes precedence), holding the debounced result for the collector to read at scrape time. The cycle path is defensive against the degraded-cluster conditions it observes: the sampling call is bounded in a monitored short-lived process, and a failed sample is neither recorded nor gossiped, so the last good row ages out through `stale_ticks`. The peer-list read is wrapped so a metadata-store exception cannot crash the cycle, and a failed read, including a member list without this node, falls back to the last member list. A gossip send to a peer whose distribution buffer is full is moved to a separate process so it cannot suspend the worker. Gossiped rows whose keys are not node names or whose values are not probabilities in [0,1] are rejected, and only cluster members' rows, and their views of members, enter the window. Older snapshots keep their rows until they leave the window. Sampler, peer list, and local node are injectable for testing.
+
+#### `aws_node_health_sup_sup.erl` and `aws_node_health_restarter.erl`
+**Purpose:** `aws_node_health_sup_sup` holds `aws_node_health_restarter` and, as a temporary child, `aws_node_health_sup`. When `aws_node_health_sup` exceeds its intensity it stops without using the restart intensity of `aws_sup`, and the restarter starts it again after a delay. The delay starts at 1 s, doubles up to 5 min, and goes back to 1 s once node health has stayed up for 5 min.
 
 #### `aws_node_health_sup.erl`
-**Purpose:** Dedicated sub-supervisor for the node-health worker (`one_for_one`, intensity 5 / period 10). Isolating the worker under its own supervisor means a crash-looping worker consumes only its own restart budget and cannot cascade a top-level restart that would also take down the unrelated auth-validation worker.
+**Purpose:** Supervises the node-health worker (`one_for_one`, intensity 5 / period 10).
 
 #### `aws_node_health_metrics.erl`
 **Purpose:** `prometheus_collector` that reads the worker at scrape time and emits the `rabbitmq_aws_node_health_peer_down_probability`, `rabbitmq_aws_node_health_peer_down_suspected`, and `rabbitmq_aws_node_health_peer_down_confidence` per-peer gauges plus the unlabelled cluster-level `rabbitmq_aws_node_health_cluster_congested` gauge (1 when the debounced verdict is `cluster_wide`). Crash-safe: a missing or busy worker yields no metrics rather than failing the scrape.
@@ -213,7 +218,7 @@ The plugin uses Cuttlefish schema (`priv/schema/aws.schema`) to translate `rabbi
 - `aws.node_health.enabled` - Main toggle (default: false)
 - `aws.node_health.interval_ms` - Sampling/recompute period (default: 1000)
 - `aws.node_health.window` - Rolling decision window size (default: 30)
-- `aws.node_health.stale_ticks` - Evict a peer row not refreshed within this many ticks (default: 5)
+- `aws.node_health.stale_ticks` - Evict a row, this node's own included, not refreshed within this many ticks (default: 5)
 - `aws.node_health.confirm_ticks` - Hysteresis: consecutive cycles a node must be the raw suspect before `suspected` is published (default: 3)
 - `aws.node_health.clear_ticks` - Hysteresis: consecutive cycles without being the raw suspect before a published suspect clears (default: 3)
 

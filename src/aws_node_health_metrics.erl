@@ -11,7 +11,8 @@
 %% unlabelled cluster-level gauge:
 %%
 %%   rabbitmq_aws_node_health_peer_down_probability -- this node's own view of each peer's
-%%       down-probability (the raw failure-detector row; needs no gossip).
+%%       down-probability (its last good failure-detector row, limited to cluster
+%%       members; needs no gossip).
 %%   rabbitmq_aws_node_health_peer_down_suspected   -- 1 if the cross-node decision attributes
 %%       that peer as the single degraded node, else 0.
 %%   rabbitmq_aws_node_health_peer_down_confidence  -- confidence in [0,1] that the peer is the
@@ -63,16 +64,16 @@ deregister_cleanup(_Registry) ->
     ok.
 
 collect_mf(_Registry, Callback) ->
-    case read_worker() of
+    case read_samples() of
         unavailable ->
             ok;
-        {OwnView, Verdict, Scores} ->
+        {Probability, Suspected, Confidence, Congested} ->
             Callback(
                 create_mf(
                     rabbitmq_aws_node_health_peer_down_probability,
                     "This node's estimated probability that each peer node is down",
                     gauge,
-                    probability_samples(OwnView)
+                    Probability
                 )
             ),
             Callback(
@@ -80,7 +81,7 @@ collect_mf(_Registry, Callback) ->
                     rabbitmq_aws_node_health_peer_down_suspected,
                     "Whether each peer node is attributed as the single degraded node (1) or not (0)",
                     gauge,
-                    suspected_samples(node(), Scores)
+                    Suspected
                 )
             ),
             Callback(
@@ -88,7 +89,7 @@ collect_mf(_Registry, Callback) ->
                     rabbitmq_aws_node_health_peer_down_confidence,
                     "Confidence in [0,1] that each peer node is the single degraded node",
                     gauge,
-                    confidence_samples(node(), Scores)
+                    Confidence
                 )
             ),
             Callback(
@@ -96,7 +97,7 @@ collect_mf(_Registry, Callback) ->
                     rabbitmq_aws_node_health_cluster_congested,
                     "Whether cluster network degradation is symmetric across nodes (1), not attributable to any single node, or not (0)",
                     gauge,
-                    congested_sample(Verdict)
+                    Congested
                 )
             ),
             ok
@@ -106,13 +107,19 @@ collect_mf(_Registry, Callback) ->
 %% Internal
 %%--------------------------------------------------------------------
 
-%% Read the worker's own view and scores in a single call, tolerating a worker
-%% that is not running or is too busy to answer promptly. A crash or a long
-%% block here would fail (or stall) the whole /metrics scrape.
-read_worker() ->
+%% Read the worker's own view and scores in a single call and build the samples,
+%% tolerating a worker that is not running, is too busy to answer promptly or
+%% returns a shape the builders don't expect. A crash or a long block here would
+%% fail (or stall) the whole /metrics scrape.
+read_samples() ->
     try
         {OwnView, #{verdict := Verdict, scores := Scores}} = aws_node_health_worker:report(),
-        {OwnView, Verdict, Scores}
+        {
+            probability_samples(OwnView),
+            suspected_samples(node(), Scores),
+            confidence_samples(node(), Scores),
+            congested_sample(Verdict)
+        }
     catch
         %% Expected fast paths when the feature is disabled or the worker's
         %% mailbox is backed up: emit no families and stay silent.
