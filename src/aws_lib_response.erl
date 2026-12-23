@@ -88,6 +88,12 @@ decode_error_body(ContentType, Body) ->
 %% already-formatted result (whose body format_response/1 already decoded), so
 %% the body is decoded exactly once per response. The two arguments must come
 %% from the same response.
+classify_response({error, {invalid_proxy, _Reason}}, _Formatted) ->
+    not_retriable;
+classify_response({error, {proxy_connect_failed, Status}}, _Formatted) when
+    Status >= 400, Status < 500
+->
+    not_retriable;
 classify_response(Response, Formatted) ->
     classify_status(aws_lib_httpc:response_status(Response), Formatted).
 

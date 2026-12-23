@@ -3,21 +3,8 @@
 %% vim:ft=erlang:
 %% -*- mode: erlang; -*-
 
-%% The single owner of the Gun request lifecycle for the plugin.
-%%
-%% Before this module, the open -> await_up -> request -> await -> await_body ->
-%% close sequence was open-coded in the AWS API path (aws_lib) and in three
-%% near-identical metadata-service sites (aws_lib_config). That duplication
-%% caused real bugs (the await_body error handling had to be fixed in three
-%% places) and drift (connect timeouts differed between paths). Every caller now
-%% routes through here, so the lifecycle, timeout handling, header
-%% normalization, and response shaping live in exactly one place.
-%%
-%% The connection handle is an OPAQUE conn(): callers obtain one from open/3,
-%% hand it back to request/6 and close/1, and never touch the underlying Gun pid
-%% directly. This keeps the "one place owns Gun" invariant enforceable -- a
-%% caller cannot reach around the boundary and issue its own gun:get/await on the
-%% handle.
+%% The single owner of the Gun request lifecycle for the plugin, including proxy tunnels.
+%% Callers get an opaque conn() from open/3 and never touch the Gun pid.
 -module(aws_lib_httpc).
 
 -export([open/3, request/6, request/7, close/1, response_status/1]).
@@ -26,23 +13,21 @@
 
 -include("aws_lib.hrl").
 
-%% Opaque connection handle. A bare Gun pid today; kept opaque so it can grow
-%% (e.g. to carry host/port for stale-connection reconnect, issues #91/#107)
-%% without changing any caller.
--opaque conn() :: pid().
+%% Opaque connection handle: a Gun pid, or a Gun pid plus the CONNECT tunnel stream ref.
+-opaque conn() :: pid() | {tunnel, pid(), gun:stream_ref()}.
 
 -type open_opts() :: #{
     transport => tcp | tls,
     protocols => [http | http2],
     connect_timeout => timeout(),
-    %% Gun's reconnection count. Omitted, gun defaults to 5 (a dropped socket
-    %% reconnects in the background). A bounded reuse caller (issue #91) passes
-    %% 0 so a dropped connection terminates the Gun process instead: a request
-    %% on it then fails fast via gun:await's process monitor ({error, {down,
-    %% _}}) rather than blocking on a background reconnect.
+    %% Gun's reconnection count. Omitted, Gun defaults to 5. Always 0 for a proxy tunnel.
     retry => non_neg_integer(),
     %% Request (await/await_body) timeout, consulted only by request/7.
-    timeout => timeout()
+    timeout => timeout(),
+    %% Tunnel through this HTTP proxy with CONNECT.
+    proxy => aws_lib_proxy:proxy(),
+    %% TLS options for the target, inside the tunnel when a proxy is set.
+    tls_opts => [ssl:tls_client_option()]
 }.
 
 %% The response tuple this module produces, consumed by
@@ -56,12 +41,12 @@
     | {error, term()}.
 
 -spec open(Host :: string(), Port :: inet:port_number(), Opts :: open_opts()) ->
-    {ok, conn()} | {error, {gun_open_failed | gun_connection_failed, term()}}.
-%% @doc Open a Gun connection and wait for it to come up. The transport,
-%% protocols, and connect timeout are taken from Opts; an open failure is
-%% reported as {gun_open_failed, _} and an await_up failure as
-%% {gun_connection_failed, _}, with the socket closed in the latter case.
+    {ok, conn()}
+    | {error, {gun_open_failed | gun_connection_failed | proxy_connect_failed, term()}}.
+%% @doc Open a Gun connection, or a CONNECT tunnel when Opts has a proxy, and wait for it to come up.
 %% @end
+open(Host, Port, #{proxy := Proxy} = Opts) ->
+    open_tunnel(Host, Port, Proxy, Opts);
 open(Host, Port, Opts) ->
     ConnectTimeout = maps:get(connect_timeout, Opts, infinity),
     GunOpts0 = #{
@@ -69,13 +54,7 @@ open(Host, Port, Opts) ->
         protocols => maps:get(protocols, Opts, [http]),
         connect_timeout => ConnectTimeout
     },
-    %% Only override gun's default retry count when the caller asks; existing
-    %% one-shot callers leave it unset and keep gun's default behaviour.
-    GunOpts =
-        case maps:find(retry, Opts) of
-            {ok, Retry} -> GunOpts0#{retry => Retry};
-            error -> GunOpts0
-        end,
+    GunOpts = maps:merge(GunOpts0, maps:with([retry, tls_opts], Opts)),
     case gun:open(Host, Port, GunOpts) of
         {ok, ConnPid} ->
             case gun:await_up(ConnPid, ConnectTimeout) of
@@ -83,6 +62,7 @@ open(Host, Port, Opts) ->
                     {ok, ConnPid};
                 {error, Reason} ->
                     gun:close(ConnPid),
+                    gun:flush(ConnPid),
                     {error, {gun_connection_failed, Reason}}
             end;
         {error, Reason} ->
@@ -104,19 +84,18 @@ open(Host, Port, Opts) ->
 %% or body-read failure (including a raise, which is caught).
 %% @end
 request(Conn, Method, Path, Headers, Body, Timeout) ->
+    {ConnPid, ReqOpts} = conn_pid_and_opts(Conn),
     HeadersBin = normalize_headers(Headers),
     try
-        StreamRef = do_gun_request(Conn, Method, Path, HeadersBin, Body),
-        case gun:await(Conn, StreamRef, Timeout) of
+        StreamRef = do_gun_request(ConnPid, Method, Path, HeadersBin, Body, ReqOpts),
+        case gun:await(ConnPid, StreamRef, Timeout) of
             {response, fin, Status, RespHeaders} ->
                 {ok, {
                     {http_version, Status, status_text(Status)}, RespHeaders, <<>>
                 }};
             {response, nofin, Status, RespHeaders} ->
-                %% await_body/3 can return {error, timeout} (and other {error, _}
-                %% reasons); surface it cleanly rather than letting a hard match
-                %% turn it into a {badmatch, _} term.
-                case gun:await_body(Conn, StreamRef, Timeout) of
+                %% await_body/3 can return {error, timeout}; surface it rather than raise a badmatch.
+                case gun:await_body(ConnPid, StreamRef, Timeout) of
                     {ok, RespBody} ->
                         {ok, {
                             {http_version, Status, status_text(Status)},
@@ -177,8 +156,10 @@ request(Host, Port, Method, Path, Headers, Body, Opts) ->
 -spec close(Conn :: conn()) -> ok.
 %% @doc Close a connection opened with open/3.
 %% @end
-close(Conn) ->
-    gun:close(Conn).
+close({tunnel, ConnPid, _StreamRef}) ->
+    gun:close(ConnPid);
+close(ConnPid) ->
+    gun:close(ConnPid).
 
 %%--------------------------------------------------------------------
 %% Internal
@@ -190,20 +171,107 @@ normalize_headers(Headers) ->
 to_binary(Value) when is_binary(Value) -> Value;
 to_binary(Value) when is_list(Value) -> list_to_binary(Value).
 
-do_gun_request(Conn, get, Path, Headers, _Body) ->
+open_tunnel(Host, Port, #{host := ProxyHost, port := ProxyPort} = Proxy, Opts) ->
+    Deadline = deadline(maps:get(connect_timeout, Opts, infinity)),
+    GunOpts = #{
+        transport => tcp,
+        protocols => [http],
+        connect_timeout => remaining(Deadline),
+        retry => 0
+    },
+    case gun:open(ProxyHost, ProxyPort, GunOpts) of
+        {ok, ConnPid} ->
+            case await_tunnel(ConnPid, Host, Port, Proxy, Opts, Deadline) of
+                {ok, StreamRef} ->
+                    {ok, {tunnel, ConnPid, StreamRef}};
+                {error, _} = Error ->
+                    gun:close(ConnPid),
+                    gun:flush(ConnPid),
+                    Error
+            end;
+        {error, Reason} ->
+            {error, {gun_open_failed, Reason}}
+    end.
+
+await_tunnel(ConnPid, Host, Port, Proxy, Opts, Deadline) ->
+    case gun:await_up(ConnPid, remaining(Deadline)) of
+        {ok, _Protocol} ->
+            Dest = destination(Host, Port, Opts, Deadline),
+            StreamRef = gun:connect(ConnPid, Dest, proxy_headers(Proxy)),
+            await_connect(ConnPid, StreamRef, Deadline);
+        {error, Reason} ->
+            {error, {gun_connection_failed, Reason}}
+    end.
+
+await_connect(ConnPid, StreamRef, Deadline) ->
+    case gun:await(ConnPid, StreamRef, remaining(Deadline)) of
+        {inform, _Status, _Headers} ->
+            await_connect(ConnPid, StreamRef, Deadline);
+        {response, _IsFin, Status, _Headers} when Status >= 200, Status < 300 ->
+            case gun:await(ConnPid, StreamRef, remaining(Deadline)) of
+                {up, _Protocol} -> {ok, StreamRef};
+                {error, Reason} -> {error, {gun_connection_failed, Reason}};
+                Other -> {error, {gun_connection_failed, {unexpected, Other}}}
+            end;
+        {response, _IsFin, Status, _Headers} ->
+            {error, {proxy_connect_failed, Status}};
+        {error, Reason} ->
+            {error, {gun_connection_failed, Reason}};
+        Other ->
+            {error, {gun_connection_failed, {unexpected, Other}}}
+    end.
+
+%% Gun requires exactly one protocol for a plain tunnel, so a tcp target always uses [http].
+destination(Host, Port, Opts, Deadline) ->
+    case maps:get(transport, Opts, tcp) of
+        tls ->
+            #{
+                host => Host,
+                port => Port,
+                transport => tls,
+                protocols => maps:get(protocols, Opts, [http]),
+                tls_opts => maps:get(tls_opts, Opts, []),
+                tls_handshake_timeout => remaining(Deadline)
+            };
+        tcp ->
+            #{host => Host, port => Port, transport => tcp, protocols => [http]}
+    end.
+
+%% Gun keeps the CONNECT destination in its stream state, so credentials go in a header instead.
+proxy_headers(#{username := User, password := Pass}) ->
+    [
+        {<<"proxy-authorization">>,
+            <<"Basic ", (base64:encode(<<User/binary, ":", Pass/binary>>))/binary>>}
+    ];
+proxy_headers(_Proxy) ->
+    [].
+
+deadline(infinity) -> infinity;
+deadline(Timeout) -> erlang:monotonic_time(millisecond) + Timeout.
+
+remaining(infinity) -> infinity;
+remaining(Deadline) -> max(0, Deadline - erlang:monotonic_time(millisecond)).
+
+conn_pid_and_opts({tunnel, ConnPid, StreamRef}) -> {ConnPid, #{tunnel => StreamRef}};
+conn_pid_and_opts(ConnPid) -> {ConnPid, #{}}.
+
+%% The direct path keeps gun:get/3 so existing callers and mocks see no change.
+do_gun_request(Conn, get, Path, Headers, _Body, ReqOpts) when map_size(ReqOpts) =:= 0 ->
     gun:get(Conn, Path, Headers);
-do_gun_request(Conn, post, Path, Headers, Body) ->
-    gun:post(Conn, Path, Headers, Body, #{});
-do_gun_request(Conn, put, Path, Headers, Body) ->
-    gun:put(Conn, Path, Headers, Body, #{});
-do_gun_request(Conn, head, Path, Headers, _Body) ->
-    gun:head(Conn, Path, Headers, #{});
-do_gun_request(Conn, delete, Path, Headers, _Body) ->
-    gun:delete(Conn, Path, Headers, #{});
-do_gun_request(Conn, patch, Path, Headers, Body) ->
-    gun:patch(Conn, Path, Headers, Body, #{});
-do_gun_request(Conn, options, Path, Headers, _Body) ->
-    gun:options(Conn, Path, Headers, #{}).
+do_gun_request(Conn, get, Path, Headers, _Body, ReqOpts) ->
+    gun:get(Conn, Path, Headers, ReqOpts);
+do_gun_request(Conn, post, Path, Headers, Body, ReqOpts) ->
+    gun:post(Conn, Path, Headers, Body, ReqOpts);
+do_gun_request(Conn, put, Path, Headers, Body, ReqOpts) ->
+    gun:put(Conn, Path, Headers, Body, ReqOpts);
+do_gun_request(Conn, head, Path, Headers, _Body, ReqOpts) ->
+    gun:head(Conn, Path, Headers, ReqOpts);
+do_gun_request(Conn, delete, Path, Headers, _Body, ReqOpts) ->
+    gun:delete(Conn, Path, Headers, ReqOpts);
+do_gun_request(Conn, patch, Path, Headers, Body, ReqOpts) ->
+    gun:patch(Conn, Path, Headers, Body, ReqOpts);
+do_gun_request(Conn, options, Path, Headers, _Body, ReqOpts) ->
+    gun:options(Conn, Path, Headers, ReqOpts).
 
 %% The reason phrase for a status code, used to build the status line Gun does
 %% not carry. Response construction, so it lives here alongside the rest of the
