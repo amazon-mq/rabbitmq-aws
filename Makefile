@@ -15,6 +15,9 @@ dep_aten = hex 0.6.0 aten
 
 # RabbitMQ v3.13.x falls back to meck's master branch, which no longer exists.
 dep_meck = hex 1.0.0
+
+# Pins Gun for v3.13.x, where RabbitMQ does not. v4.2.x keeps its own 2.4.0 pin.
+dep_gun = hex 2.9.0
 DEPS = rabbit_common rabbit rabbitmq_management rabbitmq_prometheus gun jose aten
 TEST_DEPS = meck proper rabbitmq_ct_helpers rabbitmq_ct_client_helpers rabbitmq_auth_backend_ldap rabbitmq_auth_backend_http rabbitmq_auth_backend_oauth2
 LOCAL_DEPS = crypto inets ssl xmerl public_key eldap
