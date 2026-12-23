@@ -23,6 +23,11 @@
 -compile(export_all).
 -compile(nowarn_export_all).
 
+-define(PROXY_OS_ENV, [
+    "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"
+]).
+-define(PROXY_APP_ENV, [proxy_https_proxy, proxy_http_proxy, proxy_no_proxy]).
+
 %%====================================================================
 %% CT callbacks
 %%====================================================================
@@ -36,6 +41,8 @@ all() ->
     ].
 
 init_per_suite(Config0) ->
+    SavedProxyEnv = save_proxy_env(),
+    clear_proxy_env(),
     Config = rabbit_ct_helpers:run_setup_steps(Config0),
     {ok, _} = application:ensure_all_started(ssl),
     {ok, _} = application:ensure_all_started(gun),
@@ -97,6 +104,7 @@ init_per_suite(Config0) ->
     ok = meck:new(aws_iam, [no_link]),
     meck:expect(aws_iam, assume_role, fun(_RoleArn, State) -> {ok, State} end),
     [
+        {saved_proxy_env, SavedProxyEnv},
         {listen_sock, ListenSock},
         {port, Port},
         {server, Server},
@@ -108,6 +116,7 @@ init_per_suite(Config0) ->
     ].
 
 end_per_suite(Config) ->
+    restore_proxy_env(?config(saved_proxy_env, Config)),
     os:unsetenv("AWS_ENDPOINT_URL"),
     os:unsetenv("AWS_ENDPOINT_URL_S3"),
     os:unsetenv("AWS_ENDPOINT_URL_SECRETSMANAGER"),
@@ -281,6 +290,24 @@ resolved_values_in_app_env(_Config) ->
     [CertKeyMap | _] = CertsKeys,
     ?assert(maps:is_key(cert, CertKeyMap)),
     ?assert(maps:is_key(key, CertKeyMap)).
+
+save_proxy_env() ->
+    {
+        [{Name, os:getenv(Name)} || Name <- ?PROXY_OS_ENV],
+        [{Key, application:get_env(aws, Key)} || Key <- ?PROXY_APP_ENV]
+    }.
+
+%% The listener is plain http on 127.0.0.1, so a runner's proxy env must not apply.
+clear_proxy_env() ->
+    [os:unsetenv(Name) || Name <- ?PROXY_OS_ENV],
+    [application:unset_env(aws, Key) || Key <- ?PROXY_APP_ENV],
+    ok.
+
+restore_proxy_env({OsEnv, AppEnv}) ->
+    clear_proxy_env(),
+    [os:putenv(Name, Value) || {Name, Value} <- OsEnv, Value =/= false],
+    [application:set_env(aws, Key, Value) || {Key, {ok, Value}} <- AppEnv],
+    ok.
 
 %%====================================================================
 %% Internal -- cert generation
