@@ -101,7 +101,9 @@
     imdsv2_token = undefined :: imdsv2token() | undefined,
     %% Per-state override for the AWS API request timeout (ms). undefined means
     %% use ?DEFAULT_API_TIMEOUT. Set via aws_lib:set_timeout/2.
-    timeout = undefined :: timeout() | undefined
+    timeout = undefined :: timeout() | undefined,
+    %% Explicit proxy settings from aws_lib:set_proxy/2. undefined means use rabbitmq.conf or the env.
+    proxy = undefined :: aws_lib_proxy:settings() | undefined
 }).
 -type aws_config() :: #aws_config{}.
 
@@ -111,10 +113,10 @@
     %% A reusable connection carried across a bounded unit of work (e.g. the
     %% boot ARN-resolution pass). `undefined' = one-shot mode (the default for
     %% all callers that do not opt in). `none' = reuse mode armed but no
-    %% connection cached yet. `{Conn, Host, Port}' = a cached connection to the
+    %% connection cached yet. `{Conn, Host, Port, Route}' = a cached connection to the
     %% given endpoint. api_request_with_retries seeds from and writes back to
     %% this field when it is not `undefined'.
-    reuse_conn :: {aws_lib_httpc:conn(), string(), inet:port_number()} | none | undefined
+    reuse_conn :: {aws_lib_httpc:conn(), string(), inet:port_number(), integer()} | none | undefined
 }).
 %% Type aws_state() and related result types are defined in aws_lib.erl
 
