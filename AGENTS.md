@@ -6,7 +6,7 @@ This repository is `amazon-mq/rabbitmq-aws`, a RabbitMQ plugin. It's usually che
 
 - `README.md`: what the plugin does and how it's configured
 - `CODEBASE_SUMMARY.md`: the modules and how they fit together
-- `AGENTS-aws_lib.md` and `README-aws_lib.md`: the `aws_lib` AWS client, which depends on the rest of the plugin only through `include/aws.hrl`, `aws_log` and the `aws_prefer_imdsv2` key in the `aws` application environment
+- `AGENTS-aws_lib.md` and `README-aws_lib.md`: the `aws_lib` AWS client, which depends on the rest of the plugin only through `include/aws.hrl`, `aws_log` and the `aws_prefer_imdsv2` and `proxy_*` keys in the `aws` application environment
 - `AUTH_VALIDATION.md`: the auth configuration validation endpoint
 - `NODE_HEALTH.md` and `NODE_HEALTH_TESTING.md`: node health detection
 

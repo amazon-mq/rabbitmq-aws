@@ -207,6 +207,21 @@
     [{datatype, atom}]}.
 
 %%--------------------------------------------------------------------------------------------------
+%% HTTP proxy for AWS API requests
+%%
+%% @doc Proxy URL for https AWS endpoints, such as http://user:pass@proxy:3128.
+{mapping, "aws.proxy.https_proxy", "aws.proxy_https_proxy",
+    [{datatype, string}]}.
+
+%% @doc Proxy URL for http AWS endpoints.
+{mapping, "aws.proxy.http_proxy", "aws.proxy_http_proxy",
+    [{datatype, string}]}.
+
+%% @doc Comma-separated hosts, domains, IPs, CIDR ranges or host:port entries that skip the proxy.
+{mapping, "aws.proxy.no_proxy", "aws.proxy_no_proxy",
+    [{datatype, string}]}.
+
+%%--------------------------------------------------------------------------------------------------
 %% misc
 %%
 %% @doc Custom headers for AWS STS calls. Header name should be the exact case-sensitive headername

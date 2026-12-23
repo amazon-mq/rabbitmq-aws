@@ -54,6 +54,7 @@ RequestHeaders = [{"Content-Type", "application/x-amz-json-1.0"},
 | `aws_lib:get_credentials/1` | Get credentials from state |
 | `aws_lib:set_credentials/3` | Set access key and secret key |
 | `aws_lib:set_credentials/4` | Set access key, secret key, and session token |
+| `aws_lib:set_proxy/2` | Set explicit proxy settings. `#{}` forces direct connections |
 | `aws_lib:has_credentials/1` | Check if valid credentials are present |
 | `aws_lib:refresh_credentials/1` | Load credentials from environment/config/IMDS |
 | `aws_lib:ensure_credentials_valid/1` | Refresh credentials if missing or expired |
@@ -109,6 +110,20 @@ By default, IMDSv2 (session-authenticated) is preferred. Falls back to IMDSv1 on
 ```
 
 Also available via Cuttlefish schema (`priv/schema/aws.schema`) as `aws.arns.prefer_imdsv2` for RabbitMQ plugin integration. The bare `aws.prefer_imdsv2` key is owned by the `rabbitmq_aws` library, so this plugin scopes its own setting under `aws.arns` to avoid a mapping collision.
+
+### HTTP Proxy
+
+AWS API requests tunnel through an HTTP proxy with `CONNECT` when one applies. Settings come from the first of these sources that sets any key:
+
+1. `aws_lib:set_proxy/2`, with a map of `https_proxy`, `http_proxy` and `no_proxy` strings
+2. The `proxy_https_proxy`, `proxy_http_proxy` and `proxy_no_proxy` keys in the `aws` application environment
+3. The `https_proxy`, `http_proxy` and `no_proxy` environment variables, lower case first
+
+Values are trimmed and an empty value counts as unset. A proxy URL with no scheme counts as `http://`, and one with no port uses 80. Only `http://` proxies are supported.
+
+IMDS requests never use the proxy. A bad proxy URL returns an error, is not retried and never falls back to a direct connection.
+
+The error reasons are `{invalid_proxy, Reason}` for a bad proxy URL and `{proxy_connect_failed, Status}` when the proxy refuses `CONNECT`. A 4xx from the proxy is not retried. `aws_lib:set_proxy/2` ignores keys other than `https_proxy`, `http_proxy` and `no_proxy`.
 
 ## Build
 

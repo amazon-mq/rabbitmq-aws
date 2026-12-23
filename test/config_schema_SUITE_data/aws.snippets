@@ -470,5 +470,20 @@
     {aws_node_health_clear_ticks,
         "aws.node_health.clear_ticks = 6",
         [{aws, [{node_health_clear_ticks, 6}]}],
-        [aws_node_health_clear_ticks]}
+        [aws_node_health_clear_ticks]},
+
+    {aws_proxy_https_proxy,
+        "aws.proxy.https_proxy = http://proxy.internal:3128",
+        [{aws, [{proxy_https_proxy, "http://proxy.internal:3128"}]}],
+        [aws_proxy_https_proxy]},
+
+    {aws_proxy_http_proxy,
+        "aws.proxy.http_proxy = http://proxy.internal:3128",
+        [{aws, [{proxy_http_proxy, "http://proxy.internal:3128"}]}],
+        [aws_proxy_http_proxy]},
+
+    {aws_proxy_no_proxy,
+        "aws.proxy.no_proxy = localhost,.internal,10.0.0.0/8",
+        [{aws, [{proxy_no_proxy, "localhost,.internal,10.0.0.0/8"}]}],
+        [aws_proxy_no_proxy]}
 ].

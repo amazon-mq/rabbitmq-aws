@@ -8,7 +8,7 @@ Originally forked from [gmr/httpc-aws](https://github.com/gmr/httpc-aws).
 
 aws_lib exists to be vendored **inside the RabbitMQ broker** to back Amazon MQ plugins that touch a handful of services (S3, STS, ACM-PCA, Secrets Manager, EC2). It is deliberately **not** a general-purpose AWS SDK.
 
-**Hard constraint:** the dependency footprint must stay minimal. It uses `gun` for HTTP and `rabbit_json` from `rabbit_common` for JSON, both already in the broker, so aws_lib adds zero new vendored dependencies to the broker. Within the plugin it uses only `include/aws.hrl` for the logging macros, `aws_log:format_term/1`, and the `aws_prefer_imdsv2` key in the `aws` application environment. This is the dominant design constraint - it is the reason aws_lib exists rather than using [aws-erlang](https://github.com/aws-beam/aws-erlang) or [erlcloud](https://github.com/erlcloud/erlcloud), both of which are excellent but carry dependency footprints that cannot go inside the broker.
+**Hard constraint:** the dependency footprint must stay minimal. It uses `gun` for HTTP and `rabbit_json` from `rabbit_common` for JSON, both already in the broker, so aws_lib adds zero new vendored dependencies to the broker. Within the plugin it uses only `include/aws.hrl` for the logging macros, `aws_log:format_term/1`, and the `aws_prefer_imdsv2`, `proxy_https_proxy`, `proxy_http_proxy` and `proxy_no_proxy` keys in the `aws` application environment. This is the dominant design constraint - it is the reason aws_lib exists rather than using [aws-erlang](https://github.com/aws-beam/aws-erlang) or [erlcloud](https://github.com/erlcloud/erlcloud), both of which are excellent but carry dependency footprints that cannot go inside the broker.
 
 **Evaluating feature requests:** the test is "does the thing aws_lib exists to do need it?" - not "does erlcloud / aws-erlang have it?" Those libraries are useful references for finding bugs and validating approaches, but feature parity with them is explicitly a non-goal. Reaching for parity turns a focused core into a second-rate SDK and inflates the dependency surface that aws_lib was created to avoid.
 
@@ -55,6 +55,7 @@ Uses Gun (HTTP/1.1 and HTTP/2). `aws_lib_httpc` owns the request lifecycle. `get
 | `aws_lib_sign` | AWS Signature Version 4: canonical request, signing key derivation, authorization header |
 | `aws_lib_ops` | Higher-level EC2 operations: create/delete EBS snapshots |
 | `aws_lib_httpc` | The Gun request lifecycle: open, request, close, response shaping |
+| `aws_lib_proxy` | Pure proxy decision: proxy URL parsing, NO_PROXY matching, URL redaction |
 | `aws_lib_response` | Formats responses, decodes bodies by content type, classifies failures as retriable or not |
 | `aws_lib_retry` | The retry loop: attempt sequencing, backoff sleep, exhaustion |
 | `aws_lib_json` | JSON decoding via `rabbit_json`, converts to proplists with string keys |
@@ -104,3 +105,5 @@ make t=aws_lib_tests eunit
 ## Configuration
 
 Application env `aws_prefer_imdsv2` (default: `true`) controls whether IMDSv2 is attempted before IMDSv1. Also exposed via Cuttlefish schema at `priv/schema/aws.schema` as `aws.arns.prefer_imdsv2` for RabbitMQ integration (the bare `aws.prefer_imdsv2` key belongs to the `rabbitmq_aws` library).
+
+Application env `proxy_https_proxy`, `proxy_http_proxy` and `proxy_no_proxy` set the HTTP proxy for AWS API requests. They are exposed as `aws.proxy.*` in `priv/schema/aws.schema` and read only by `aws_lib_config:proxy_settings/1`.

@@ -100,6 +100,29 @@ Each node samples its per-peer reachability, gossips it to the others so every n
 
 See **[NODE_HEALTH.md](NODE_HEALTH.md)** for the full reference: the metrics, the detection logic, and the configuration keys needed to enable it.
 
+## HTTP Proxy
+
+AWS API requests can go through an HTTP proxy. The plugin opens a tunnel with `CONNECT`, so TLS runs end to end between the broker and AWS.
+
+Set the proxy in `rabbitmq.conf`:
+
+```ini
+aws.proxy.https_proxy = http://user:pass@proxy.internal:3128
+aws.proxy.http_proxy = http://proxy.internal:3128
+aws.proxy.no_proxy = localhost,.internal,10.0.0.0/8
+```
+
+When none of these keys is set, the plugin reads `https_proxy`, `HTTPS_PROXY`, `http_proxy`, `HTTP_PROXY`, `no_proxy` and `NO_PROXY` from the environment. Lower case names win. The first source that sets any key decides all of them. Values are trimmed and an empty value counts as unset.
+
+- `https_proxy` is used for `https://` AWS endpoints and `http_proxy` for `http://` ones
+- Only `http://` proxy URLs are supported. A URL with no scheme counts as `http://`, and a URL with no port uses 80
+- Proxy credentials are sent only to the proxy, in `Proxy-Authorization` on the `CONNECT` request
+- A password in `aws.proxy.*` shows in the node's application environment, for example in `rabbitmqctl environment`. Prefer a proxy that needs no credentials, or set it through the environment variables
+- `no_proxy` takes `*`, host names, domain suffixes, IP addresses, CIDR ranges and `host:port` entries. `example.com` matches `example.com` and its subdomains but not `badexample.com`
+- A bad proxy URL fails the request. The plugin never falls back to a direct connection
+- Requests to the EC2 instance metadata service never use the proxy
+- The auth configuration validation endpoint does not use these settings
+
 ## Installation
 
 Visit the [GitHub Releases](https://github.com/amazon-mq/rabbitmq-aws/releases) page for this project to download the `ez` file for this plugin. Then, copy the `ez` file to the [correct location](https://www.rabbitmq.com/docs/plugins#plugin-directories) for your RabbitMQ broker to find it. Finally, enable the plugin as described [in the official documentation](https://www.rabbitmq.com/docs/plugins#ways-to-enable-plugins).
