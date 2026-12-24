@@ -186,11 +186,9 @@ cluster_wide_suspects_no_node_test() ->
 
 %% Precedence invariant: the dominant-single-node paths (P2, P3) are evaluated
 %% BEFORE the cluster-wide guard, so a dominating node is attributed even when
-%% enough nodes are elevated to satisfy the cluster-wide condition. The
-%% debounce's instant clear of a held suspect on a raw cluster_wide verdict
-%% relies on this (see aws_node_health_worker:debounce/2): a raw cluster_wide is
-%% emitted only when no node dominates. These tests pin the order so a future
-%% reordering that let cluster_wide pre-empt P2/P3 is caught.
+%% enough nodes are elevated to satisfy the cluster-wide condition, and a raw
+%% cluster_wide is emitted only when no node dominates. These tests pin the
+%% order so a future reordering that let cluster_wide pre-empt P2/P3 is caught.
 
 %% P2 (sustained-extreme, wide margin) wins over a co-occurring cluster-wide
 %% condition: rmq0 is extreme while rmq1/rmq2 are elevated enough that all three
