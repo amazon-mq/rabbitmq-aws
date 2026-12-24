@@ -4,7 +4,7 @@ How the node-health detector is tested, at two levels: automated suites that pin
 
 ## Automated tests
 
-- `test/aws_node_health_tests.erl` (eunit) - the captured probability fixtures replayed through the worker, with the published verdicts recorded per phase, including the ticks where a fault is not named and where a healthy node is. `run2/0` and `run3/0` replay at three ticks per snapshot, a rate recovered from `aten`'s sample counts, and the other captures at one. Also the pure scorer against synthetic windows: every path (P1, P2, P3), P2's extreme-fraction boundary, the cluster-wide guard, the sub-three-node guard, and the continuous-loss onset-to-sustained hand-off. Each hand-off case asserts the path-specific confidence value (P2's extreme fraction, P1's flap ratio), which fingerprints the attributing path through the public result even though `analyze/2` does not return it
+- `test/aws_node_health_tests.erl` (eunit) - the captured probability fixtures replayed through the worker, with the published verdicts recorded per phase, including the ticks where a fault is not named and where a healthy node is. `run2/0` and `run3/0` replay at three ticks per snapshot, a rate recovered from `aten`'s sample counts, and the other captures at one. Also the pure scorer against synthetic windows: every path (P1, P2, P3), P2's extreme-fraction boundary, the cluster-wide guard, the sub-three-node guard, and the continuous-loss onset-to-sustained hand-off. Each hand-off case asserts the path-specific confidence value (P2's extreme fraction, P1's flap ratio)
 - `test/prop_aws_node_health_SUITE.erl` (property-based) - invariants over randomly generated matrices: the scorer never crashes, verdict and scores never disagree, a symmetric matrix is never attributed, and below three nodes the verdict is `clean`
 - `test/aws_node_health_restarter_tests.erl` (eunit) - a crash-looping node health is started again after a delay that doubles up to a cap and resets after a stable period
 - `test/aws_node_health_worker_tests.erl`, `test/aws_node_health_metrics_tests.erl`, `test/aws_node_health_config_tests.erl` (eunit) - row validation, member filtering and stale-row pruning, the `confirm_ticks` and `clear_ticks` hysteresis, a rolling restart that restarts each of the observer's two peers once and a replaced node, gossip to peers and a raising `peers_fun`, a silent `aten_sink`, the warmup before P2 can attribute, the collector's sample builders, and the config reads and bounds
@@ -19,9 +19,9 @@ The scorer tests use synthetic windows, and the replay tests use captured ones. 
 
 ### Recovering the firing path
 
-`aws_node_health:analyze/2` returns only the verdict (`clean` | `{suspect, Node}` | `cluster_wide`); it does not report which of P1, P2, or P3 attributed a suspect, and the published `suspected` and `confidence` gauges do not distinguish the paths at steady state (P2 and P3 both approach a confidence of ~1.0). Timing inference is unreliable because each path's warmup depends on how full the window is.
+The published `suspected` and `confidence` gauges do not say which of P1, P2 or P3 attributed a suspect, and at steady state P2 and P3 both approach a confidence of ~1.0. Timing inference is unreliable because each path's warmup depends on how full the window is.
 
-The reliable method reads the path directly. The worker's `#state{}` holds the live window and the analysis config, reachable with `sys:get_state/1`. The probe below fetches both, calls the real `analyze/2` for the ground-truth verdict, and recomputes the P1/P2/P3 fire predicates against the same window. It cross-checks its recomputed verdict against the real one and reports `match, ok` when they agree, so a faithful reproduction is proven rather than assumed, and the fire booleans can be trusted.
+`aws_node_health:analyze/2` reports the path that fired under the `path` key: `p1`, `p2`, `p3`, or `none` when no node is named. The worker's `#state{}` holds the live window and the analysis config, reachable with `sys:get_state/1`, so the probe below runs the real `analyze/2` against them.
 
 > [!NOTE]
 > The probe reads `#state{}` fields positionally: the window is field 7 and the analysis config is field 11 as of this writing. Confirm these indices against `aws_node_health_worker.erl` if the record layout changes.
@@ -29,57 +29,11 @@ The reliable method reads the path directly. The worker's `#state{}` holds the l
 ```erlang
 begin
   S = sys:get_state(aws_node_health_worker),
-  Window = element(7, S),
-  Cfg = element(11, S),
-  Official = aws_node_health:analyze(Cfg, Window),
-  Nodes = lists:usort(lists:flatten([[Obs | maps:keys(V)] || Snap <- Window, {Obs, V} <- maps:to_list(Snap)])),
-  Median = fun(L0) -> L = lists:sort(L0), Nn = length(L), case Nn rem 2 of 1 -> float(lists:nth(Nn div 2 + 1, L)); 0 -> (lists:nth(Nn div 2, L) + lists:nth(Nn div 2 + 1, L)) / 2 end end,
-  SnapInbound = fun(Snap, X) -> Vals = [maps:get(X, V) || {Obs, V} <- maps:to_list(Snap), Obs =/= X, is_map(V), maps:is_key(X, V)], case Vals of [] -> none; _ -> {ok, Median(Vals)} end end,
-  InSeries = fun(X) -> [M || Snap <- Window, {ok, M} <- [SnapInbound(Snap, X)]] end,
-  MedOf = fun(X) -> case InSeries(X) of [] -> 0.0; Sr -> Median(Sr) end end,
-  Extreme = maps:get(extreme, Cfg),
-  Denom = max(length(Window), maps:get(window, Cfg, length(Window))),
-  FracOf = fun(X) -> Sr = InSeries(X), length([1 || V <- Sr, V >= Extreme]) / max(1, Denom) end,
-  Upcross = fun(Sr) -> element(1, lists:foldl(fun(V, {Acc, Prev}) -> case is_number(Prev) andalso Prev < Extreme andalso V >= Extreme of true -> {Acc + 1, V}; false -> {Acc, V} end end, {0, undefined}, lists:reverse(Sr))) end,
-  FlapOf = fun(X) -> Upcross(InSeries(X)) end,
-  OwnViewMed = fun(Obsvr, Peer) -> Vs = lists:filtermap(fun(Snap) -> case maps:get(Obsvr, Snap, undefined) of Vm when is_map(Vm) -> case maps:find(Peer, Vm) of {ok, P} -> {true, P}; error -> false end; _ -> false end end, Window), case Vs of [] -> none; _ -> {ok, Median(Vs)} end end,
-  OwnOutMin = fun(X) -> PM = [M || Peer <- Nodes, Peer =/= X, {ok, M} <- [OwnViewMed(X, Peer)]], case PM of [] -> 0.0; _ -> lists:min(PM) end end,
-  OwnSeen = fun(X) -> lists:any(fun(Peer) -> OwnViewMed(X, Peer) =/= none end, [P || P <- Nodes, P =/= X]) end,
-  Med = maps:from_list([{N, MedOf(N)} || N <- Nodes]),
-  Frac = maps:from_list([{N, FracOf(N)} || N <- Nodes]),
-  Flaps = maps:from_list([{N, FlapOf(N)} || N <- Nodes]),
-  OwnOut = maps:from_list([{N, OwnOutMin(N)} || N <- Nodes]),
-  Sorted = lists:sort(Nodes),
-  ArgMax = fun(ScoreMap) -> lists:foldl(fun(N, B) -> case maps:get(N, ScoreMap) > maps:get(B, ScoreMap) of true -> N; false -> B end end, hd(Sorted), tl(Sorted)) end,
-  Cand = ArgMax(Med),
-  Others = [N || N <- Nodes, N =/= Cand],
-  OthersMaxMed = lists:max([0.0 | [maps:get(N, Med) || N <- Others]]),
-  Marg = maps:get(Cand, Med) - OthersMaxMed,
-  NumElev = length([N || N <- Nodes, maps:get(N, Med) >= maps:get(elevated, Cfg)]),
-  P2Fire = Marg >= maps:get(margin, Cfg) andalso maps:get(Cand, Frac) >= maps:get(extreme_frac, Cfg),
-  CW = NumElev >= maps:get(cluster_min_nodes, Cfg),
-  CandOwn = maps:get(Cand, OwnOut),
-  OthersOwnMax = lists:max([0.0 | [maps:get(N, OwnOut) || N <- Others]]),
-  RowsPresent = lists:all(fun(N) -> OwnSeen(N) end, Others),
-  P3Fire = maps:get(Cand, Med) >= maps:get(bidir_inbound, Cfg) andalso CandOwn >= maps:get(bidir_outbound, Cfg) andalso CandOwn - OthersOwnMax >= maps:get(bidir_margin, Cfg) andalso RowsPresent,
-  P1Cand = ArgMax(Flaps),
-  P1Others = [N || N <- Nodes, N =/= P1Cand],
-  Pristine = maps:get(pristine, Cfg),
-  FlapMin = maps:get(flap_min, Cfg),
-  P1OthersPristine = lists:all(fun(N) -> maps:get(N, Med) < Pristine andalso maps:get(N, Flaps) < FlapMin end, P1Others),
-  P1Fire = P1OthersPristine andalso maps:get(P1Cand, Flaps) >= FlapMin,
-  MyVerdict = if P2Fire -> {suspect, Cand, p2}; P3Fire -> {suspect, Cand, p3}; CW -> cluster_wide; P1Fire -> {suspect, P1Cand, p1}; true -> clean end,
-  OffV = maps:get(verdict, Official),
-  Match = case {OffV, MyVerdict} of {clean, clean} -> ok; {cluster_wide, cluster_wide} -> ok; {{suspect, X}, {suspect, X, _}} -> ok; _ -> mismatch end,
-  CS = InSeries(Cand),
-  NHi = length([1 || V <- CS, V >= 0.9]),
-  NMid = length([1 || V <- CS, V >= 0.5, V < 0.9]),
-  NLo = length([1 || V <- CS, V < 0.5]),
-  {off, OffV, my, MyVerdict, cand, Cand, cmed, maps:get(Cand, Med), cfrac, maps:get(Cand, Frac), cflap, maps:get(Cand, Flaps), cown, maps:get(Cand, OwnOut), buckets, {NHi, NMid, NLo, length(CS)}, fires, [P2Fire, P3Fire, CW, P1Fire], match, Match}
+  maps:with([verdict, path, scores], aws_node_health:analyze(element(11, S), element(7, S)))
 end.
 ```
 
-Save the expression to a file on the observed node, for example `/tmp/nh_probe.erl`, and run it with `rabbitmqctl eval "$(cat /tmp/nh_probe.erl)"`. The result fields are: `off` the real verdict, `my` the recomputed verdict tagged with the firing path, `cand` the candidate, `cmed`/`cfrac`/`cflap`/`cown` the candidate's inbound median, extreme fraction, flap count, and own-outbound minimum, `buckets` the candidate's inbound-series distribution as `{>=0.9, 0.5..0.9, <0.5, total}`, `fires` the `[P2, P3, cluster_wide, P1]` predicate booleans, and `match` the cross-check (`ok` or `mismatch`).
+Save the expression to a file on the observed node, for example `/tmp/nh_probe.erl`, and run it with `rabbitmqctl eval "$(cat /tmp/nh_probe.erl)"`. The result is the raw verdict before the worker's debounce, and the path that produced it.
 
 ### Fault injection
 
@@ -144,10 +98,10 @@ ssh "$fault_ssh" "sudo tc qdisc del dev $iface root 2>/dev/null; sudo tc qdisc s
 
 ### Representative results
 
-A continuous 50% egress-loss fault on a three-node cluster, observed with the driver above (`match, ok` on every sample, so the recovered path is trustworthy):
+A continuous 50% egress-loss fault on a three-node cluster, observed with the driver above. These runs predate the current scorer rules, and used an earlier probe that recomputed the paths and matched the real verdict on every sample:
 
 - Onset: the candidate is attributed within a few seconds via P1. Stochastic loss oscillates the probability across the extreme threshold before it pins high, and those crossings trip the flap path well before the extreme fraction can fill P2's gate
-- Sustained: by roughly `extreme_frac * window` ticks (about 24s at the defaults) the extreme fraction fills, the probability is pinned (inbound median 1.0, all window samples extreme), the flap count decays to zero so P1 no longer fires, and P2 holds the suspect for the remainder of the fault. Verified with the fault confirmed present on every poll, the verdict never fell back to `clean`
+- Sustained: by roughly `extreme_frac * window` ticks (about 24s at the defaults) the extreme fraction fills. The probability is pinned (inbound median 1.0, all window samples extreme), the flap count decays to zero so P1 no longer fires, and P2 holds the suspect for the remainder of the fault. Verified with the fault confirmed present on every poll, the verdict never fell back to `clean`
 - P3 never fired for this egress-only fault: the degraded node still saw its peers normally, so its own-outbound minimum stayed near zero
 - No healthy node was attributed at any point, and the verdict returned to `clean` after the fault was removed and the window flushed
 

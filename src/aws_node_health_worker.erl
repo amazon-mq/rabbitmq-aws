@@ -210,8 +210,8 @@ init(Config0) ->
         window_max = maps:get(window_max, Config),
         stale_ticks = maps:get(stale_ticks, Config),
         interval_ms = Interval,
-        %% Tell the scorer the configured window size so its extreme-fraction
-        %% denominator is the full window, not the still-filling length.
+        %% Tell the scorer the configured window size, so that P2 needs
+        %% `extreme_frac` of half of it in extreme samples and P3 half of it.
         analysis = (maps:get(analysis, Config))#{window => maps:get(window_max, Config)},
         confirm_ticks = maps:get(confirm_ticks, Config),
         clear_ticks = maps:get(clear_ticks, Config)
