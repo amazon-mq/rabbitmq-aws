@@ -83,6 +83,21 @@ uniform_matrix() ->
         end
     ).
 
+%% A symmetric window whose shared value changes from tick to tick, so every
+%% node has the same series and the same crossings of the extreme threshold.
+noisy_uniform_matrix() ->
+    ?LET(
+        {Nodes, Vs},
+        {node_set(), non_empty(list(frequency([{6, 0.0}, {1, prob()}, {2, 1.0}])))},
+        [
+            maps:from_list([
+                {O, maps:from_list([{P, V} || P <- Nodes, P =/= O])}
+             || O <- Nodes
+            ])
+         || V <- lists:sublist(Vs, 30)
+        ]
+    ).
+
 two_node_window() ->
     gen_window(lists:sublist(?NODES, 2)).
 
@@ -134,7 +149,7 @@ prop_uniform_matrix_not_attributed(_Config) ->
         fun() ->
             ?FORALL(
                 Window,
-                uniform_matrix(),
+                oneof([uniform_matrix(), noisy_uniform_matrix()]),
                 case maps:get(verdict, aws_node_health:analyze(#{}, Window)) of
                     {suspect, _} -> false;
                     _ -> true

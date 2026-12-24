@@ -31,8 +31,6 @@ strip_ticks_yields_observer_views_test() ->
     ?assertEqual(#{rmq0 => 1.0, rmq2 => 0.0}, maps:get(rmq1, Snapshot)).
 
 prune_stale_rows_drops_stale_entries_test() ->
-    %% Same input assemble_snapshot uses, but here we assert the persistent
-    %% rows map is filtered in place (memory hygiene, not just per-tick view).
     Rows = #{
         rmq0 => {10, #{rmq1 => 0.0, rmq2 => 0.0}},
         rmq1 => {10, #{rmq0 => 1.0, rmq2 => 0.0}},
@@ -117,11 +115,10 @@ worker_config(SampleFun) ->
         self_node => rmq0,
         peers_fun => fun() -> [rmq1, rmq2] end,
         sample_fun => SampleFun,
-        %% window_max = 1 keeps the window always "full" (one snapshot), so these
-        %% integration tests exercise the gen_server plumbing and the debounce in
-        %% isolation, without the extreme-fraction warmup (which needs the window
-        %% to fill). The windowing/fraction math is covered by aws_node_health's
-        %% own unit tests, which use full 30-sample windows.
+        %% window_max = 1 keeps the window always "full" (one snapshot), so the
+        %% tests that keep it exercise the gen_server plumbing and the debounce
+        %% without the extreme-fraction warmup. `published_results/1` uses the
+        %% default window, and the warmup is tested through it.
         window_max => 1,
         stale_ticks => 100,
         %% large so the periodic timer never fires during the test
@@ -376,3 +373,197 @@ row_from_a_non_atom_is_dropped_test() ->
     after
         catch gen_server:stop(Pid)
     end.
+
+%% Each tick is `{OwnRow, [{Observer, Row}]}`. Runs the ticks through a worker
+%% with the default window and debounce, and returns the published verdicts.
+published_verdicts(Ticks) ->
+    [maps:get(verdict, R) || R <- published_results(Ticks)].
+
+published_results(Ticks) ->
+    T = ets:new(nh_sampler, [set, public]),
+    SampleFun = fun() ->
+        [{row, R}] = ets:lookup(T, row),
+        R
+    end,
+    %% Every node in the ticks is a member, as a replaced node is until it is
+    %% removed from the cluster.
+    Peers = lists:usort([O || {_, Rows} <- Ticks, {O, _} <- Rows]),
+    Cfg = (worker_config(SampleFun))#{
+        peers_fun => fun() -> Peers end,
+        window_max => 30,
+        stale_ticks => 3,
+        confirm_ticks => 3,
+        clear_ticks => 3
+    },
+    {ok, Pid} = aws_node_health_worker:start_link(Cfg),
+    unlink(Pid),
+    try
+        [
+            begin
+                ets:insert(T, {row, Own}),
+                [gen_server:cast(aws_node_health_worker, {peer_row, O, R}) || {O, R} <- Rows],
+                aws_node_health_worker:refresh()
+            end
+         || {Own, Rows} <- Ticks
+        ]
+    after
+        catch gen_server:stop(Pid),
+        ets:delete(T)
+    end.
+
+%% A stopping node's heartbeats end before its connections close, so its peers
+%% see it at 1.0 until `nodedown`, after which `aten_sink` drops it and it is
+%% absent until it is back. It reads 0.0 from its first tick back, so the stop
+%% is its only crossing.
+ticks(N, Peers) ->
+    ticks(N, Peers, none).
+
+ticks(N, Peers, Stopping) ->
+    All = [rmq0 | Peers],
+    View = fun(Self) ->
+        maps:from_list([
+            {P,
+                case P of
+                    Stopping -> 1.0;
+                    _ -> 0.0
+                end}
+         || P <- All, P =/= Self
+        ])
+    end,
+    lists:duplicate(N, {View(rmq0), [{P, View(P)} || P <- Peers]}).
+
+rolling_restart_never_names_a_node_test() ->
+    Ticks =
+        ticks(10, [rmq1, rmq2]) ++
+            ticks(3, [rmq1, rmq2], rmq1) ++
+            ticks(5, [rmq2]) ++
+            ticks(10, [rmq1, rmq2]) ++
+            ticks(3, [rmq1, rmq2], rmq2) ++
+            ticks(5, [rmq1]) ++
+            ticks(30, [rmq1, rmq2]),
+    ?assertEqual(lists:duplicate(66, clean), published_verdicts(Ticks)).
+
+replaced_node_is_never_named_test() ->
+    Ticks =
+        ticks(10, [rmq1, rmq2]) ++
+            ticks(3, [rmq1, rmq2], rmq2) ++
+            ticks(5, [rmq1]) ++
+            ticks(45, [rmq1, rmq3]),
+    Results = published_results(Ticks),
+    ?assertEqual(lists:duplicate(63, clean), [maps:get(verdict, R) || R <- Results]),
+    ?assertEqual([rmq0, rmq1, rmq3], lists:sort(maps:keys(maps:get(scores, lists:last(Results))))).
+
+%% A pruned row is dropped from the worker's state, not only from the snapshot.
+pruned_rows_leave_the_worker_state_test() ->
+    Cfg = (worker_config(fun() -> #{rmq1 => 0.0} end))#{stale_ticks => 1},
+    {ok, Pid} = aws_node_health_worker:start_link(Cfg),
+    unlink(Pid),
+    try
+        gen_server:cast(aws_node_health_worker, {peer_row, rmq2, #{rmq0 => 0.0}}),
+        _ = aws_node_health_worker:refresh(),
+        ?assert(maps:is_key(rmq2, element(5, sys:get_state(Pid)))),
+        _ = aws_node_health_worker:refresh(),
+        _ = aws_node_health_worker:refresh(),
+        ?assertNot(maps:is_key(rmq2, element(5, sys:get_state(Pid))))
+    after
+        catch gen_server:stop(Pid)
+    end.
+
+gossip_casts_the_own_row_to_peers_test() ->
+    Row = #{rmq1 => 0.0, rmq2 => 0.0},
+    Cfg = (worker_config(fun() -> Row end))#{peers_fun => fun() -> [node()] end},
+    {ok, Pid} = aws_node_health_worker:start_link(Cfg),
+    unlink(Pid),
+    try
+        erlang:trace(Pid, true, [send]),
+        _ = aws_node_health_worker:refresh(),
+        Peer = node(),
+        receive
+            {trace, Pid, send, {'$gen_cast', {peer_row, rmq0, Row}}, To} ->
+                ?assertEqual({aws_node_health_worker, Peer}, To)
+        after 1000 -> error(no_gossip)
+        end,
+        receive
+            {trace, Pid, send, {'$gen_cast', {peer_row, _, _}}, Other} ->
+                error({extra_gossip, Other})
+        after 100 -> ok
+        end
+    after
+        catch erlang:trace(Pid, false, [send]),
+        catch gen_server:stop(Pid)
+    end.
+
+gossip_skips_this_node_test() ->
+    Cfg = (worker_config(fun() -> #{} end))#{
+        self_node => node(), peers_fun => fun() -> [node()] end
+    },
+    {ok, Pid} = aws_node_health_worker:start_link(Cfg),
+    unlink(Pid),
+    try
+        erlang:trace(Pid, true, [send]),
+        _ = aws_node_health_worker:refresh(),
+        receive
+            {trace, Pid, send, {'$gen_cast', {peer_row, _, _}}, To} -> error({gossiped_to, To})
+        after 100 -> ok
+        end
+    after
+        catch erlang:trace(Pid, false, [send]),
+        catch gen_server:stop(Pid)
+    end.
+
+%% A `peers_fun` that raises costs one gossip round, not the worker.
+raising_peers_fun_does_not_stop_the_cycle_test() ->
+    Cfg = (worker_config(fun() -> #{rmq1 => 0.0, rmq2 => 0.0} end))#{
+        peers_fun => fun() -> error(metadata_store_unavailable) end,
+        confirm_ticks => 1
+    },
+    {ok, Pid} = aws_node_health_worker:start_link(Cfg),
+    unlink(Pid),
+    try
+        gen_server:cast(aws_node_health_worker, {peer_row, rmq1, #{rmq0 => 1.0, rmq2 => 0.0}}),
+        gen_server:cast(aws_node_health_worker, {peer_row, rmq2, #{rmq0 => 1.0, rmq1 => 0.0}}),
+        ?assertEqual({suspect, rmq0}, maps:get(verdict, aws_node_health_worker:refresh()))
+    after
+        catch gen_server:stop(Pid)
+    end.
+
+%% An `aten_sink` that never replies costs the 500 ms sample bound per tick, well
+%% below the 5 s timeout of `aten_sink:get_failure_probabilities/0`, and the cycle
+%% still publishes from the peers' rows.
+silent_aten_sink_is_bounded_test() ->
+    Sink = spawn_link(fun Loop() ->
+        receive
+            stop -> ok;
+            _ -> Loop()
+        end
+    end),
+    Cfg = (maps:remove(sample_fun, worker_config(undefined)))#{confirm_ticks => 1},
+    try
+        true = register(aten_sink, Sink),
+        {ok, Pid} = aws_node_health_worker:start_link(Cfg),
+        unlink(Pid),
+        try
+            gen_server:cast(aws_node_health_worker, {peer_row, rmq1, #{rmq0 => 1.0, rmq2 => 0.0}}),
+            gen_server:cast(aws_node_health_worker, {peer_row, rmq2, #{rmq0 => 1.0, rmq1 => 0.0}}),
+            {Us, Latest} = timer:tc(fun() ->
+                gen_server:call(aws_node_health_worker, refresh, 2000)
+            end),
+            ?assertEqual({suspect, rmq0}, maps:get(verdict, Latest)),
+            ?assert(Us >= 500_000),
+            ?assert(Us < 1_000_000)
+        after
+            catch gen_server:stop(Pid)
+        end
+    after
+        Sink ! stop
+    end.
+
+%% P2 needs a node extreme for `extreme_frac` of the configured window, so a
+%% worker that has just started does not attribute through P2 from its first
+%% few ticks.
+fresh_worker_does_not_attribute_via_p2_before_the_window_fills_test() ->
+    Fault = {
+        #{rmq1 => 0.0, rmq2 => 0.0},
+        [{rmq1, #{rmq0 => 1.0, rmq2 => 0.0}}, {rmq2, #{rmq0 => 1.0, rmq1 => 0.0}}]
+    },
+    ?assertEqual(lists:duplicate(10, clean), published_verdicts(lists:duplicate(10, Fault))).
