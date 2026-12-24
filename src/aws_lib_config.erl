@@ -27,7 +27,8 @@
     load_imdsv2_token/0,
     instance_metadata_request_headers/1,
     region/1,
-    endpoint_url/1
+    endpoint_url/1,
+    proxy_settings/1
 ]).
 
 %% Export all for unit tests
@@ -1076,3 +1077,58 @@ maybe_imdsv2_token_headers(Config) ->
                     {ok, [{?METADATA_TOKEN, Value}], Config1}
             end
     end.
+
+-spec proxy_settings(Explicit :: aws_lib_proxy:settings() | undefined) -> aws_lib_proxy:settings().
+%% @doc Proxy settings from the highest source that sets any key: explicit, then app env, then OS env.
+proxy_settings(undefined) ->
+    case proxy_settings_from(fun proxy_app_env/1) of
+        Settings when map_size(Settings) > 0 -> Settings;
+        _ -> proxy_settings_from(fun proxy_os_env/1)
+    end;
+proxy_settings(Explicit) when is_map(Explicit) ->
+    proxy_settings_from(fun(Key) -> non_empty_string(maps:get(Key, Explicit, undefined)) end).
+
+proxy_settings_from(Lookup) ->
+    maps:from_list([
+        {Key, Value}
+     || Key <- [https_proxy, http_proxy, no_proxy], Value <- [Lookup(Key)], Value =/= undefined
+    ]).
+
+proxy_app_env(Key) ->
+    case application:get_env(aws, proxy_app_key(Key)) of
+        {ok, Value} -> non_empty_string(Value);
+        undefined -> undefined
+    end.
+
+proxy_app_key(https_proxy) -> proxy_https_proxy;
+proxy_app_key(http_proxy) -> proxy_http_proxy;
+proxy_app_key(no_proxy) -> proxy_no_proxy.
+
+%% Lower case names first, as curl does.
+proxy_os_env(Key) ->
+    Lower = atom_to_list(Key),
+    first_set([Lower, string:uppercase(Lower)]).
+
+first_set([]) ->
+    undefined;
+first_set([Name | Rest]) ->
+    case non_empty_string(os:getenv(Name)) of
+        undefined -> first_set(Rest);
+        Value -> Value
+    end.
+
+%% A flat, trimmed, non-empty string, or undefined.
+non_empty_string(Value) when is_binary(Value); is_list(Value) ->
+    try unicode:characters_to_list(Value) of
+        List when is_list(List) ->
+            case string:trim(List) of
+                "" -> undefined;
+                Trimmed -> Trimmed
+            end;
+        _ ->
+            undefined
+    catch
+        error:_ -> undefined
+    end;
+non_empty_string(_) ->
+    undefined.

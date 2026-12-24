@@ -896,3 +896,143 @@ setup_test_credentials_env_var() ->
         "AWS_SHARED_CREDENTIALS_FILE",
         "test_aws_credentials.ini"
     ).
+
+-define(PROXY_OS_VARS, [
+    "https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY"
+]).
+-define(PROXY_APP_KEYS, [proxy_https_proxy, proxy_http_proxy, proxy_no_proxy]).
+
+clear_proxy_env() ->
+    [os:unsetenv(V) || V <- ?PROXY_OS_VARS],
+    [application:unset_env(aws, K) || K <- ?PROXY_APP_KEYS],
+    ok.
+
+proxy_settings_test_() ->
+    {foreach, fun clear_proxy_env/0, fun(_) -> clear_proxy_env() end, [
+        {"nothing set gives an empty map", fun() ->
+            ?assertEqual(#{}, aws_lib_config:proxy_settings(undefined))
+        end},
+        {"reads the OS env", fun() ->
+            os:putenv("HTTPS_PROXY", "http://a:1"),
+            os:putenv("HTTP_PROXY", "http://b:2"),
+            os:putenv("NO_PROXY", "localhost"),
+            ?assertEqual(
+                #{https_proxy => "http://a:1", http_proxy => "http://b:2", no_proxy => "localhost"},
+                aws_lib_config:proxy_settings(undefined)
+            )
+        end},
+        {"lower case env names win over upper case", fun() ->
+            os:putenv("https_proxy", "http://lower:1"),
+            os:putenv("HTTPS_PROXY", "http://upper:1"),
+            ?assertEqual(
+                #{https_proxy => "http://lower:1"}, aws_lib_config:proxy_settings(undefined)
+            )
+        end},
+        {"an empty lower case name falls through to upper case", fun() ->
+            os:putenv("https_proxy", ""),
+            os:putenv("HTTPS_PROXY", "http://upper:1"),
+            ?assertEqual(
+                #{https_proxy => "http://upper:1"}, aws_lib_config:proxy_settings(undefined)
+            )
+        end},
+        {"app env beats OS env", fun() ->
+            os:putenv("HTTPS_PROXY", "http://env:1"),
+            application:set_env(aws, proxy_https_proxy, "http://conf:1"),
+            ?assertEqual(
+                #{https_proxy => "http://conf:1"}, aws_lib_config:proxy_settings(undefined)
+            )
+        end},
+        {"app env with only no_proxy still hides the OS env", fun() ->
+            os:putenv("HTTPS_PROXY", "http://env:1"),
+            application:set_env(aws, proxy_no_proxy, "localhost"),
+            ?assertEqual(#{no_proxy => "localhost"}, aws_lib_config:proxy_settings(undefined))
+        end},
+        {"an empty app env value counts as unset", fun() ->
+            os:putenv("HTTPS_PROXY", "http://env:1"),
+            application:set_env(aws, proxy_https_proxy, ""),
+            ?assertEqual(#{https_proxy => "http://env:1"}, aws_lib_config:proxy_settings(undefined))
+        end},
+        {"a binary app env value becomes a string", fun() ->
+            application:set_env(aws, proxy_https_proxy, <<"http://conf:1">>),
+            ?assertEqual(
+                #{https_proxy => "http://conf:1"}, aws_lib_config:proxy_settings(undefined)
+            )
+        end},
+        {"explicit settings beat everything", fun() ->
+            os:putenv("HTTPS_PROXY", "http://env:1"),
+            application:set_env(aws, proxy_https_proxy, "http://conf:1"),
+            ?assertEqual(
+                #{http_proxy => "http://explicit:1"},
+                aws_lib_config:proxy_settings(#{http_proxy => "http://explicit:1"})
+            )
+        end},
+        {"explicit empty map forces direct", fun() ->
+            os:putenv("HTTPS_PROXY", "http://env:1"),
+            ?assertEqual(#{}, aws_lib_config:proxy_settings(#{}))
+        end},
+        {"a value with surrounding whitespace is trimmed", fun() ->
+            os:putenv("HTTPS_PROXY", "  http://env:1\n"),
+            ?assertEqual(#{https_proxy => "http://env:1"}, aws_lib_config:proxy_settings(undefined))
+        end},
+        {"a whitespace-only app env value counts as unset", fun() ->
+            os:putenv("HTTPS_PROXY", "http://env:1"),
+            application:set_env(aws, proxy_https_proxy, " \n"),
+            ?assertEqual(#{https_proxy => "http://env:1"}, aws_lib_config:proxy_settings(undefined))
+        end},
+        {"a non-string app env value counts as unset", fun() ->
+            os:putenv("HTTPS_PROXY", "http://env:1"),
+            application:set_env(aws, proxy_https_proxy, 42),
+            ?assertEqual(#{https_proxy => "http://env:1"}, aws_lib_config:proxy_settings(undefined))
+        end},
+        {"an explicit binary value becomes a string", fun() ->
+            ?assertEqual(
+                #{https_proxy => "http://x:1"},
+                aws_lib_config:proxy_settings(#{https_proxy => <<"http://x:1">>})
+            )
+        end},
+        {"an explicit unknown key and an empty value are dropped", fun() ->
+            ?assertEqual(
+                #{http_proxy => "http://x:1"},
+                aws_lib_config:proxy_settings(#{
+                    http_proxy => " http://x:1 ", https_proxy => "", bogus => "y"
+                })
+            )
+        end}
+    ]}.
+
+metadata_ignores_proxy_test_() ->
+    {foreach,
+        fun() ->
+            meck:new(gun, []),
+            meck:new(aws_lib, [passthrough]),
+            reset_environment(),
+            clear_proxy_env(),
+            os:putenv("HTTP_PROXY", "http://proxy:3128"),
+            os:putenv("HTTPS_PROXY", "http://proxy:3128"),
+            application:set_env(aws, proxy_http_proxy, "http://proxy:3128"),
+            application:set_env(aws, aws_prefer_imdsv2, false),
+            [gun, aws_lib]
+        end,
+        fun(Mods) ->
+            clear_proxy_env(),
+            application:unset_env(aws, aws_prefer_imdsv2),
+            meck:unload(Mods)
+        end,
+        [
+            {"IMDS connects direct with proxy settings present", fun() ->
+                S = #aws_config{
+                    proxy = #{https_proxy => "http://proxy:3128", http_proxy => "http://proxy:3128"}
+                },
+                meck:expect(aws_lib, ensure_imdsv2_token_valid, 1, {ok, undefined, S}),
+                meck:expect(gun, open, fun(_, _, _) -> {ok, pid} end),
+                meck:expect(gun, close, fun(_) -> ok end),
+                meck:expect(gun, await_up, fun(_, _) -> {ok, http} end),
+                meck:expect(gun, get, fun(_, _, _) -> stream_ref end),
+                meck:expect(gun, await, fun(_, _, _) -> {response, nofin, 200, []} end),
+                meck:expect(gun, await_body, fun(_, _, _) -> {ok, <<"i-1">>} end),
+                ?assertEqual({ok, "i-1", S}, aws_lib_config:instance_id(S)),
+                ?assert(meck:called(gun, open, ["169.254.169.254", 80, '_'])),
+                ?assertNot(meck:called(gun, open, ["proxy", '_', '_'])),
+                ?assertNot(meck:called(gun, connect, '_'))
+            end}
+        ]}.

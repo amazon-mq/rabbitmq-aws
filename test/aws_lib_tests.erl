@@ -606,6 +606,7 @@ api_get_request_test_() ->
             setup(),
             meck:new(gun, []),
             meck:new(aws_lib_config, []),
+            meck:expect(aws_lib_config, proxy_settings, fun(_) -> #{} end),
             %% aws_lib_config is a strict mock here; endpoint/4 consults
             %% endpoint_url/1, so it must be expected. No override: target the
             %% default AWS endpoint.
@@ -926,6 +927,7 @@ api_get_request_test_() ->
                 %% must be retried, not raised as {gun_connection_failed, _}.
                 meck:expect(gun, open, fun(_, _, _) -> {ok, pid} end),
                 meck:expect(gun, close, fun(_) -> ok end),
+                meck:expect(gun, flush, fun(_) -> ok end),
                 meck:expect(gun, await_up, fun(_, _) -> {error, timeout} end),
 
                 Result = aws_lib:api_get_request("AWS", "API", State),
@@ -945,6 +947,7 @@ connection_reuse_across_retries_test_() ->
             setup(),
             meck:new(gun, []),
             meck:new(aws_lib_config, []),
+            meck:expect(aws_lib_config, proxy_settings, fun(_) -> #{} end),
             %% aws_lib_config is a strict mock here; endpoint/4 consults
             %% endpoint_url/1, so it must be expected. No override: target the
             %% default AWS endpoint.
@@ -1162,7 +1165,7 @@ connection_reuse_across_retries_test_() ->
                 ?assertEqual(1, meck:num_calls(gun, await, '_')),
                 %% The connection was handed back, not closed.
                 ?assertEqual(0, meck:num_calls(gun, close, '_')),
-                ?assertMatch({Conn, _Host, _Port}, StateOut#aws_state.reuse_conn),
+                ?assertMatch({Conn, _Host, _Port, _Route}, StateOut#aws_state.reuse_conn),
                 Conn ! stop,
                 meck:validate(gun)
             end}
@@ -1175,6 +1178,7 @@ ensure_credentials_valid_test_() ->
         fun() ->
             setup(),
             meck:new(aws_lib_config, []),
+            meck:expect(aws_lib_config, proxy_settings, fun(_) -> #{} end),
             [aws_lib_config]
         end,
         fun(Mods) ->
@@ -1404,6 +1408,7 @@ backoff_between_attempts_only_test_() ->
             setup(),
             meck:new(gun, []),
             meck:new(aws_lib_config, []),
+            meck:expect(aws_lib_config, proxy_settings, fun(_) -> #{} end),
             meck:expect(aws_lib_config, endpoint_url, fun(_) -> undefined end),
             meck:new(timer, [passthrough, unstick]),
             meck:expect(timer, sleep, fun(_) -> ok end),
@@ -1485,3 +1490,165 @@ log(#{msg := {report, _}}, _) ->
     ok;
 log(#{msg := {Format, Args}}, #{config := #{pid := Pid}}) ->
     Pid ! {log, lists:flatten(io_lib:format(Format, Args))}.
+
+set_proxy_test_() ->
+    [
+        {"set_proxy/2 stores explicit settings", fun() ->
+            Settings = #{https_proxy => "http://proxy:3128"},
+            {ok, State} = aws_lib:set_proxy(Settings, aws_lib:new()),
+            ?assertEqual(Settings, aws_lib:explicit_proxy(State))
+        end},
+        {"a new state has no explicit settings",
+            ?_assertEqual(undefined, aws_lib:explicit_proxy(aws_lib:new()))},
+        {"set_proxy/2 rejects settings that are not a map",
+            ?_assertError(function_clause, aws_lib:set_proxy("http://proxy:3128", aws_lib:new()))}
+    ].
+
+route_test_() ->
+    Proxy = #{host => "proxy", port => 3128, username => <<"u">>, password => <<"p1">>},
+    [
+        {"the route ignores the proxy password",
+            ?_assertEqual(
+                aws_lib:route(#{proxy => Proxy}),
+                aws_lib:route(#{proxy => Proxy#{password => <<"p2">>}})
+            )},
+        {"the route follows the proxy user",
+            ?_assertNotEqual(
+                aws_lib:route(#{proxy => Proxy}),
+                aws_lib:route(#{proxy => Proxy#{username => <<"v">>}})
+            )},
+        {"the route follows the proxy port",
+            ?_assertNotEqual(
+                aws_lib:route(#{proxy => Proxy}),
+                aws_lib:route(#{proxy => Proxy#{port => 8080}})
+            )},
+        {"a direct route differs from a proxy route",
+            ?_assertNotEqual(aws_lib:route(#{}), aws_lib:route(#{proxy => Proxy}))}
+    ].
+
+invalid_proxy_test_() ->
+    {foreach,
+        fun() ->
+            setup(),
+            meck:new(gun, []),
+            meck:new(timer, [passthrough, unstick]),
+            meck:expect(timer, sleep, fun(_) -> ok end),
+            [gun, timer]
+        end,
+        fun(Mods) ->
+            teardown(ok),
+            meck:unload(Mods)
+        end,
+        [
+            {"a bad proxy URL fails closed without retry or connection", fun() ->
+                State0 = set_test_credentials("Key", "Secret", undefined, {{3016, 4, 1}, {12, 0, 0}}),
+                {ok, State1} = aws_lib:set_region("us-east-1", State0),
+                {ok, State} = aws_lib:set_proxy(
+                    #{https_proxy => "https://user:secret@proxy:3128"}, State1
+                ),
+                Messages = capture_log(fun() ->
+                    ?assertMatch(
+                        {error, {invalid_proxy, _}, _}, aws_lib:api_get_request("ec2", "/", State)
+                    )
+                end),
+                ?assertNot(meck:called(gun, open, '_')),
+                ?assertNot(meck:called(timer, sleep, '_')),
+                ?assert(
+                    lists:any(
+                        fun(M) -> string:find(M, "https://proxy:3128") =/= nomatch end, Messages
+                    )
+                ),
+                ?assertNot(lists:any(fun(M) -> string:find(M, "secret") =/= nomatch end, Messages))
+            end},
+            {"a 407 from the proxy stops the retry loop with its reason", fun() ->
+                {ok, State} = tunnel_state(),
+                mock_tunnel(407),
+                ?assertMatch(
+                    {error, {proxy_connect_failed, 407}, _},
+                    aws_lib:api_get_request("ec2", "/", State)
+                ),
+                ?assertEqual(1, meck:num_calls(gun, open, '_')),
+                ?assertNot(meck:called(timer, sleep, '_'))
+            end},
+            {"a 502 from the proxy is retried", fun() ->
+                {ok, State} = tunnel_state(),
+                mock_tunnel(502),
+                ?assertMatch({error, _, _}, aws_lib:api_get_request("ec2", "/", State)),
+                ?assert(meck:num_calls(gun, open, '_') > 1),
+                ?assert(meck:called(timer, sleep, '_'))
+            end},
+            {"the one-shot path also fails closed", fun() ->
+                State0 = set_test_credentials("Key", "Secret", undefined, {{3016, 4, 1}, {12, 0, 0}}),
+                {ok, State1} = aws_lib:set_region("us-east-1", State0),
+                {ok, State} = aws_lib:set_proxy(#{https_proxy => "socks5://proxy:1080"}, State1),
+                ?assertMatch({error, {invalid_proxy, _}, _}, aws_lib:get("ec2", "/", State)),
+                ?assertNot(meck:called(gun, open, '_'))
+            end},
+            {"a proxy URL reaches gun:open as the proxy host", fun() ->
+                State0 = set_test_credentials("Key", "Secret", undefined, {{3016, 4, 1}, {12, 0, 0}}),
+                {ok, State1} = aws_lib:set_region("us-east-1", State0),
+                {ok, State} = aws_lib:set_proxy(#{https_proxy => "http://proxy:3128"}, State1),
+                meck:expect(gun, open, fun("proxy", 3128, #{retry := 0}) ->
+                    {error, econnrefused}
+                end),
+                ?assertMatch({error, _, _}, aws_lib:get("ec2", "/", State)),
+                ?assert(meck:called(gun, open, ["proxy", 3128, '_']))
+            end},
+            {"a NO_PROXY host:443 entry bypasses the proxy for an https endpoint", fun() ->
+                State0 = set_test_credentials("Key", "Secret", undefined, {{3016, 4, 1}, {12, 0, 0}}),
+                {ok, State1} = aws_lib:set_region("us-east-1", State0),
+                {ok, State} = aws_lib:set_proxy(
+                    #{
+                        https_proxy => "http://proxy:3128",
+                        no_proxy => "ec2.us-east-1.amazonaws.com:443"
+                    },
+                    State1
+                ),
+                meck:expect(gun, open, fun(_, _, _) -> {error, econnrefused} end),
+                ?assertMatch({error, _, _}, aws_lib:get("ec2", "/", State)),
+                ?assert(meck:called(gun, open, ["ec2.us-east-1.amazonaws.com", 443, '_'])),
+                ?assertNot(meck:called(gun, open, ["proxy", '_', '_']))
+            end},
+            {"a reused direct connection is not reused once a proxy is set", fun() ->
+                State0 = set_test_credentials("Key", "Secret", undefined, {{3016, 4, 1}, {12, 0, 0}}),
+                {ok, State1} = aws_lib:set_region("us-east-1", State0),
+                {ok, State2} = aws_lib:set_proxy(#{}, State1),
+                State3 = aws_lib:enable_connection_reuse(State2),
+                Conn = spawn(fun() ->
+                    receive
+                        stop -> ok
+                    end
+                end),
+                meck:expect(gun, open, fun
+                    ("proxy", 3128, _) -> {error, econnrefused};
+                    (_, _, _) -> {ok, Conn}
+                end),
+                meck:expect(gun, close, fun(_) -> ok end),
+                meck:expect(gun, await_up, fun(_, _) -> {ok, http} end),
+                meck:expect(gun, get, fun(_Pid, _Path, _Headers) -> nofin end),
+                meck:expect(gun, await, fun(_Pid, _, _) ->
+                    {response, nofin, 200, [{<<"content-type">>, <<"application/json">>}]}
+                end),
+                meck:expect(gun, await_body, fun(_Pid, _, _) -> {ok, <<"{\"pass\": true}">>} end),
+                {ok, _, State4} = aws_lib:api_get_request("ec2", "/", State3),
+                ?assertEqual(0, meck:num_calls(gun, close, '_')),
+                {ok, State5} = aws_lib:set_proxy(#{https_proxy => "http://proxy:3128"}, State4),
+                ?assertMatch({error, _, _}, aws_lib:api_get_request("ec2", "/", State5)),
+                ?assert(meck:called(gun, close, [Conn])),
+                ?assert(meck:called(gun, open, ["proxy", 3128, '_'])),
+                Conn ! stop
+            end}
+        ]}.
+
+tunnel_state() ->
+    State0 = set_test_credentials("Key", "Secret", undefined, {{3016, 4, 1}, {12, 0, 0}}),
+    {ok, State1} = aws_lib:set_region("us-east-1", State0),
+    aws_lib:set_proxy(#{https_proxy => "http://proxy:3128"}, State1).
+
+mock_tunnel(Status) ->
+    meck:expect(gun, open, fun("proxy", 3128, _) -> {ok, self()} end),
+    meck:expect(gun, await_up, fun(_, _) -> {ok, http} end),
+    meck:expect(gun, connect, fun(_, _, _) -> make_ref() end),
+    meck:expect(gun, await, fun(_, _, _) -> {response, fin, Status, []} end),
+    meck:expect(gun, close, fun(_) -> ok end),
+    meck:expect(gun, flush, fun(_) -> ok end).

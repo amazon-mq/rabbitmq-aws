@@ -18,6 +18,7 @@
     set_region/2,
     get_timeout/1,
     set_timeout/2,
+    set_proxy/2,
     get_credentials/1,
     get/3, get/4, get/5,
     put/5, put/6,
@@ -51,6 +52,8 @@
 -include("aws.hrl").
 
 -opaque aws_state() :: #aws_state{}.
+%% A cached reuse connection: the conn, target host and port, and a hash of the open decision.
+-type conn_slot() :: {aws_lib_httpc:conn(), string(), inet:port_number(), integer()}.
 
 %%====================================================================
 %% State construction and accessors
@@ -98,6 +101,11 @@ get_timeout(#aws_state{config = #aws_config{timeout = Timeout}}) ->
 set_timeout(Timeout, State = #aws_state{config = Config}) ->
     {ok, State#aws_state{config = Config#aws_config{timeout = Timeout}}}.
 
+-spec set_proxy(Settings :: aws_lib_proxy:settings(), State :: aws_state()) -> {ok, aws_state()}.
+%% @doc Set explicit proxy settings. They win over rabbitmq.conf and the env. `#{}' forces direct.
+set_proxy(Settings, State = #aws_state{config = Config}) when is_map(Settings) ->
+    {ok, State#aws_state{config = Config#aws_config{proxy = Settings}}}.
+
 -spec get_credentials(State :: aws_state()) -> {ok, aws_credentials()} | {error, undefined}.
 %% @doc Get the credentials from the state.
 %% @end
@@ -123,7 +131,7 @@ close_reuse_connection(#aws_state{reuse_conn = undefined} = State) ->
     State;
 close_reuse_connection(#aws_state{reuse_conn = none} = State) ->
     State#aws_state{reuse_conn = undefined};
-close_reuse_connection(#aws_state{reuse_conn = {Conn, _Host, _Port}} = State) ->
+close_reuse_connection(#aws_state{reuse_conn = {Conn, _Host, _Port, _Route}} = State) ->
     aws_lib_httpc:close(Conn),
     State#aws_state{reuse_conn = undefined}.
 
@@ -329,7 +337,7 @@ ensure_credentials_valid(State) ->
 perform_request_direct(Service, Method, Headers, Path, Body, Options, Host, State0) ->
     case prepare_signed_request(Service, Method, Headers, Path, Body, Options, Host, State0) of
         {ok, URI, SignedHeaders, Options1, State1} ->
-            case gun_request(Method, URI, SignedHeaders, Body, Options1) of
+            case gun_request(Method, URI, SignedHeaders, Body, Options1, State1) of
                 {ok, Response} ->
                     {ok, Response, State1};
                 Error ->
@@ -715,7 +723,7 @@ api_request_with_retries(Service, Method, Path, Body, Headers, Retries, BackoffB
                                     "Request to AWS service has failed with a permanent error: ~tp",
                                     [Message]
                                 ),
-                                {stop, exhausted_error(Error), {State1, Conn1, PrevError}};
+                                {stop, stop_error(Error), {State1, Conn1, PrevError}};
                             retriable ->
                                 %% perform_request_reuse/8 hands back a live
                                 %% connection after an HTTP-level error (reused on
@@ -808,6 +816,10 @@ exhausted_error({error, _Message, {_Headers, DecodedBody}}) ->
 exhausted_error(_) ->
     {service_error, retries_exhausted}.
 
+%% A permanent error with no response, such as a bad proxy URL or a 407, keeps its reason.
+stop_error({error, Reason, undefined}) -> Reason;
+stop_error(Error) -> exhausted_error(Error).
+
 %% Note: the "skip the sleep before the final attempt" logic (issue #81 review)
 %% now lives in aws_lib_retry:with_retries/3, which owns the inter-attempt sleep
 %% after the loop was extracted (issue #85). backoff_delay/3 below stays here as
@@ -845,11 +857,11 @@ backoff_delay(Attempt, Base, Cap) ->
     Body :: body(),
     Options :: http_options(),
     State :: aws_state(),
-    ConnSlot :: {aws_lib_httpc:conn(), string(), inet:port_number()} | undefined
+    ConnSlot :: conn_slot() | undefined
 ) ->
     {
         {ok, {headers(), term()}, aws_state()} | result_error(),
-        {aws_lib_httpc:conn(), string(), inet:port_number()} | undefined,
+        conn_slot() | undefined,
         retriable | not_retriable
     }.
 perform_request_reuse(Service, Method, Headers, Path, Body, Options, State0, ConnSlot0) ->
@@ -860,32 +872,32 @@ perform_request_reuse(Service, Method, Headers, Path, Body, Options, State0, Con
                     Host = aws_lib_uri:host(Uri),
                     Port = aws_lib_uri:port(Uri),
                     Target = aws_lib_uri:target(Uri),
-                    OpenOpts = (gun_open_opts(aws_lib_uri:transport(Uri), Options1))#{retry => 0},
-                    case ensure_open(ConnSlot0, Host, Port, OpenOpts) of
-                        {ok, Conn1} ->
-                            Timeout = proplists:get_value(
-                                timeout, Options1, ?DEFAULT_API_TIMEOUT
-                            ),
-                            Response = aws_lib_httpc:request(
-                                Conn1, Method, Target, SignedHeaders, Body, Timeout
-                            ),
-                            %% Classify from the raw response (it still carries
-                            %% the numeric status) and the formatted result (it
-                            %% carries the body decoded once by
-                            %% format_response/1).
-                            Formatted = aws_lib_response:format_response(Response),
-                            classify_reuse_response(
-                                Formatted,
-                                aws_lib_response:classify_response(Response, Formatted),
-                                State1,
-                                {Conn1, Host, Port}
-                            );
-                        {error, Reason} ->
-                            {
-                                aws_lib_response:format_response({error, Reason}),
-                                undefined,
-                                retriable
-                            }
+                    OpenOpts0 = (gun_open_opts(aws_lib_uri:transport(Uri), Options1))#{retry => 0},
+                    case with_proxy(Uri, OpenOpts0, State1) of
+                        {ok, OpenOpts} ->
+                            Route = route(OpenOpts),
+                            case ensure_open(ConnSlot0, Host, Port, Route, OpenOpts) of
+                                {ok, Conn1} ->
+                                    Timeout = proplists:get_value(
+                                        timeout, Options1, ?DEFAULT_API_TIMEOUT
+                                    ),
+                                    Response = aws_lib_httpc:request(
+                                        Conn1, Method, Target, SignedHeaders, Body, Timeout
+                                    ),
+                                    %% Classify from the raw response, which has the status, and the
+                                    %% formatted result, which has the body decoded once.
+                                    Formatted = aws_lib_response:format_response(Response),
+                                    classify_reuse_response(
+                                        Formatted,
+                                        aws_lib_response:classify_response(Response, Formatted),
+                                        State1,
+                                        {Conn1, Host, Port, Route}
+                                    );
+                                {error, Reason} ->
+                                    open_failure({error, Reason}, undefined)
+                            end;
+                        {error, _} = ProxyError ->
+                            open_failure(ProxyError, ConnSlot0)
                     end;
                 {error, _Reason} = Error ->
                     %% A malformed URI never becomes valid on retry, but it is not
@@ -910,33 +922,34 @@ perform_request_reuse(Service, Method, Headers, Path, Body, Options, State0, Con
 %% the success branch.
 classify_reuse_response({ok, Result}, Verdict, State, ConnSlot) ->
     {{ok, Result, State}, ConnSlot, Verdict};
-classify_reuse_response({error, _Reason, undefined} = Err, Verdict, _State, {Conn, _, _}) ->
+classify_reuse_response({error, _Reason, undefined} = Err, Verdict, _State, {Conn, _, _, _}) ->
     aws_lib_httpc:close(Conn),
     {Err, undefined, Verdict};
 classify_reuse_response({error, _Message, _Payload} = Err, Verdict, _State, ConnSlot) ->
     {Err, ConnSlot, Verdict}.
 
-%% Return a usable connection to Host:Port. If the carried slot targets the same
-%% host, reuse it; if it targets a different host (cross-service boot pass),
-%% close the old one and open fresh; if none is carried, open fresh. A carried
-%% connection is reused as-is: if it has since died, gun:await's process monitor
-%% surfaces a transport error and the next attempt reopens.
-ensure_open(undefined, Host, Port, OpenOpts) ->
+%% Reuse the carried conn when host, port and route match; otherwise close it and open fresh.
+%% A dead carried conn fails its request with a transport error, and the next attempt reopens.
+ensure_open(undefined, Host, Port, _Route, OpenOpts) ->
     aws_lib_httpc:open(Host, Port, OpenOpts);
-ensure_open({Conn, Host, Port}, Host, Port, _OpenOpts) ->
+ensure_open({Conn, Host, Port, Route}, Host, Port, Route, _OpenOpts) ->
     {ok, Conn};
-ensure_open({OldConn, _OldHost, _OldPort}, Host, Port, OpenOpts) ->
+ensure_open({OldConn, _OldHost, _OldPort, _OldRoute}, Host, Port, _Route, OpenOpts) ->
     aws_lib_httpc:close(OldConn),
     aws_lib_httpc:open(Host, Port, OpenOpts).
 
-close_if_open(undefined) -> ok;
-close_if_open({Conn, _Host, _Port}) -> aws_lib_httpc:close(Conn).
+%% A hash of the open decision, so a cached conn is not reused across a proxy change.
+%% The hash is kept in `aws_state()', so it leaves out the proxy password.
+route(#{proxy := Proxy}) ->
+    erlang:phash2(maps:with([host, port, username], Proxy));
+route(_OpenOpts) ->
+    erlang:phash2(direct).
 
-%% Seed the retry loop's connection slot from the state's reuse_conn. In
-%% one-shot mode (reuse_conn = undefined, the default) this returns `undefined'
-%% and the loop opens fresh on the first attempt. In reuse mode (none or a
-%% cached {Conn, Host, Port}) the state's slot is handed in so the first attempt
-%% avoids a handshake when possible.
+close_if_open(undefined) -> ok;
+close_if_open({Conn, _Host, _Port, _Route}) -> aws_lib_httpc:close(Conn).
+
+%% Seed the retry loop from reuse_conn: `undefined' in one-shot mode or with nothing cached,
+%% otherwise the cached {Conn, Host, Port, Route} slot.
 seed_conn_from_state(#aws_state{reuse_conn = undefined}) ->
     undefined;
 seed_conn_from_state(#aws_state{reuse_conn = none}) ->
@@ -976,7 +989,7 @@ ensure_timeout_option(Options, State) ->
 %% Gun HTTP client functions. The Gun lifecycle itself lives in aws_lib_httpc;
 %% these functions build the AWS-API-specific request (URI parsing, connection
 %% options from Options) and shape the result via format_response/1.
-gun_request(Method, URI, Headers, Body, Options) ->
+gun_request(Method, URI, Headers, Body, Options, State) ->
     %% A parse or connection failure is returned as {error, Reason} (not raised)
     %% so it flows through format_response/1 into the {error, _, _} shape the
     %% retry loop in api_request_with_retries/8 matches, rather than escaping it.
@@ -986,14 +999,44 @@ gun_request(Method, URI, Headers, Body, Options) ->
             Port = aws_lib_uri:port(Uri),
             %% target/1 carries the query: Path is the Gun request line.
             Path = aws_lib_uri:target(Uri),
-            OpenOpts = gun_open_opts(aws_lib_uri:transport(Uri), Options),
-            Response = aws_lib_httpc:request(
-                Host, Port, Method, Path, Headers, Body, OpenOpts
-            ),
-            aws_lib_response:format_response(Response);
+            case with_proxy(Uri, gun_open_opts(aws_lib_uri:transport(Uri), Options), State) of
+                {ok, OpenOpts} ->
+                    Response = aws_lib_httpc:request(
+                        Host, Port, Method, Path, Headers, Body, OpenOpts
+                    ),
+                    aws_lib_response:format_response(Response);
+                {error, _} = Error ->
+                    aws_lib_response:format_response(Error)
+            end;
         {error, _Reason} = Error ->
             aws_lib_response:format_response(Error)
     end.
+
+%% Adds the proxy for this target to OpenOpts, or fails closed on a bad proxy URL.
+with_proxy(Uri, OpenOpts, State) ->
+    Settings = aws_lib_config:proxy_settings(explicit_proxy(State)),
+    Scheme = proxy_scheme(aws_lib_uri:transport(Uri)),
+    case aws_lib_proxy:for_target(Scheme, aws_lib_uri:host(Uri), aws_lib_uri:port(Uri), Settings) of
+        direct ->
+            {ok, OpenOpts};
+        {proxy, Proxy} ->
+            {ok, OpenOpts#{proxy => Proxy}};
+        {error, {invalid_proxy, Reason}} = Error ->
+            Url = aws_lib_proxy:redact(aws_lib_proxy:url_for(Scheme, Settings)),
+            ?AWS_LOG_WARNING("Invalid ~ts proxy URL ~ts: ~tp", [Scheme, Url, Reason]),
+            Error
+    end.
+
+explicit_proxy(#aws_state{config = #aws_config{proxy = Proxy}}) -> Proxy;
+explicit_proxy(_State) -> undefined.
+
+proxy_scheme(tls) -> https;
+proxy_scheme(tcp) -> http.
+
+%% Shapes a failure that happened before any request was sent, with its retry verdict.
+open_failure(Error, ConnSlot) ->
+    Formatted = aws_lib_response:format_response(Error),
+    {Formatted, ConnSlot, aws_lib_response:classify_response(Error, Formatted)}.
 
 %% Build aws_lib_httpc open options from the request Options and Transport:
 %% derive Gun protocols from the requested HTTP version, use the given transport

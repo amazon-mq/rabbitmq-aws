@@ -338,3 +338,30 @@ parse_content_type_test_() ->
             ?assertEqual(Expectation, aws_lib_response:parse_content_type("text/xml"))
         end}
     ].
+
+proxy_classify_test_() ->
+    Classify = fun(Response) ->
+        aws_lib_response:classify_response(Response, aws_lib_response:format_response(Response))
+    end,
+    [
+        {"invalid_proxy is not retriable",
+            ?_assertEqual(
+                not_retriable, Classify({error, {invalid_proxy, malformed}})
+            )},
+        {"proxy 407 is not retriable",
+            ?_assertEqual(
+                not_retriable, Classify({error, {proxy_connect_failed, 407}})
+            )},
+        {"proxy 403 is not retriable",
+            ?_assertEqual(
+                not_retriable, Classify({error, {proxy_connect_failed, 403}})
+            )},
+        {"proxy 502 is retriable",
+            ?_assertEqual(
+                retriable, Classify({error, {proxy_connect_failed, 502}})
+            )},
+        {"other transport errors stay retriable",
+            ?_assertEqual(
+                retriable, Classify({error, {gun_connection_failed, timeout}})
+            )}
+    ].
