@@ -35,6 +35,35 @@ end.
 
 Save the expression to a file on the observed node, for example `/tmp/nh_probe.erl`, and run it with `rabbitmqctl eval "$(cat /tmp/nh_probe.erl)"`. The result is the raw verdict before the worker's debounce, and the path that produced it.
 
+`rabbitmqctl` reaches the local node through the node's host name, so on a node with `netem` on its cluster interface the CLI loses packets too, and polls fail or arrive late. A degraded node can't be polled this way, and under uniform loss no node can. In those runs, log from inside the node instead. The expression below starts a process that writes the raw verdict, the path, the published verdict and each node's scores to a file once a second for `Secs` seconds. The record field positions are the same as in the probe, and the published verdict is field 13.
+
+```erlang
+begin
+  File = "/tmp/nh.log", Secs = 300,
+  End = erlang:system_time(second) + Secs,
+  spawn(fun() ->
+    {ok, Fd} = file:open(File, [write]),
+    Loop = fun L() ->
+      Now = erlang:system_time(second),
+      case Now < End of
+        false -> file:close(Fd);
+        true ->
+          Line = try
+            S = sys:get_state(aws_node_health_worker, 1500),
+            Raw = aws_node_health:analyze(element(11, S), element(7, S)),
+            io_lib:format("~w ~w ~w ~w", [maps:get(verdict, Raw), maps:get(path, Raw), maps:get(verdict, element(13, S)), maps:get(scores, Raw)])
+          catch C:E -> io_lib:format("error ~w:~w", [C, E]) end,
+          io:format(Fd, "~B ~s~n", [Now, Line]),
+          timer:sleep(1000), L()
+      end
+    end,
+    Loop()
+  end)
+end.
+```
+
+The worker's verdict covers every node in the window, the observing node included. `aws_node_health_metrics` leaves the observing node out of its own `suspected` and `confidence` gauges, so a log that names the observing node doesn't mean its metrics did.
+
 ### Fault injection
 
 Degrade one node with `tc netem` on its cluster interface. A single-interface egress-loss qdisc is unidirectional at the failure detector (the degraded node still receives its peers' heartbeats), which is why P3 does not fire for it; a genuinely bidirectional fault would require loss in both directions.
@@ -47,7 +76,21 @@ sudo tc qdisc add dev ens5 root netem loss 50%
 sudo tc qdisc del dev ens5 root
 ```
 
+For a bidirectional fault, also drop the peers' traffic to the degraded node. On each peer, with the degraded node at `10.0.1.205`:
+
+```
+sudo tc qdisc add dev ens5 root handle 1: prio bands 4 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+sudo tc qdisc add dev ens5 parent 1:4 handle 40: netem loss 50%
+sudo tc filter add dev ens5 parent 1:0 protocol ip prio 1 u32 match ip dst 10.0.1.205/32 flowid 1:4
+```
+
+For uniform loss, apply the single-node qdisc above on every node.
+
 Always pair the fault with a self-expiry timer so a dropped session cannot leave a node degraded, and confirm the qdisc is gone afterwards.
+
+At 50% loss, keep a fault under about 75 seconds. A distribution link can then reach `net_tick_timeout` at the default `net_ticktime` of 60 seconds: in one run that happened 86 seconds in, the nodes saw a partial partition, and `pause_minority` paused two of the three nodes. From then on the run measures the partition, not node health. A shorter fault can still partition: one 75-second run of uniform 30% loss partitioned as the fault ended.
+
+`tc` is in the `iproute-tc` package on Amazon Linux 2023.
 
 ### Driver
 
@@ -106,3 +149,15 @@ A continuous 50% egress-loss fault on a three-node cluster, observed with the dr
 - No healthy node was attributed at any point, and the verdict returned to `clean` after the fault was removed and the window flushed
 
 The onset-via-P1 and sustained-via-P2 behaviours are pinned as regression guards in `test/aws_node_health_tests.erl` (`continuous_loss_onset_is_attributed_via_p1_test/0` and `sustained_egress_fault_is_held_via_p2_without_flaps_test/0`).
+
+### Results at e7e42fb
+
+Runs on RabbitMQ `v3.13.7`, OTP 26, three `m7g.large` nodes and the default settings, observed from every node:
+
+- 50% egress loss on one node: P1 named it within about 15 seconds of onset, and P2 took over about 73 seconds in. No healthy node was named. At 86 seconds a distribution link reached `net_tick_timeout` and the cluster partitioned, as described under fault injection
+- 50% egress loss on one node for 60 seconds, with 5% or 10% egress loss on the other two: P1 named it intermittently, and each of the other observers published it for between 19 and 43 of the 60 seconds. P2 and P3 never named it. No healthy node was named
+- Bidirectional 50% loss on one node for 75 seconds: P1 named it within about 10 seconds, P3 named it for a few seconds, and P2 held it for the rest of the fault. No healthy node was named
+- Uniform loss on every node for 75 seconds: at 30%, a healthy node was published as a suspect by another observer in six of nine runs logged from inside the nodes, by P2, P3 or both, between stretches of `cluster_wide`. At 20%, the verdict stayed `clean`. See [issue #268](https://github.com/amazon-mq/rabbitmq-aws/issues/268)
+- A rolling restart of all three nodes: `clean` on every observer throughout
+- 50% egress loss on one node for 45 seconds, then a restart of that node: it was named within about 10 seconds, the published suspect cleared within about 10 seconds of stopping the node, and it wasn't named again after it rejoined
+- After a fault is removed, the failure-detector probability falls slowly. One observer named the node for about 55 seconds after a bidirectional fault ended, and `cluster_wide` stayed published for up to about 30 seconds after uniform loss ended
