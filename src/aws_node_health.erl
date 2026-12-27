@@ -105,7 +105,10 @@ default_config() ->
         %% peer (the culprit) high and the other low, so the culprit's own
         %% outbound clearly dominates. This relative test replaces an absolute
         %% one, which flickered false-positive at borderline uniform loss.
-        bidir_margin => 0.2
+        bidir_margin => 0.2,
+        %% P2 and P3 name a node only when the links among the other nodes
+        %% have stalled at most this many times, as counted by the worker
+        stall_max => 1
     }.
 
 -spec analyze(map(), [snapshot()]) -> result().
@@ -188,11 +191,17 @@ score(Config, Window, Nodes, Current) ->
      || N <- Current, maps:get(N, FracExtreme) >= maps:get(extreme_frac, Config)
     ]),
     P2 = [{T, p2_check(T, Current, Entries, Med, FracExtreme, Config)} || T <- P2Tried],
-    {P2Candidate, {P2Holds, P2Fire}} =
+    {P2Candidate, {P2Holds0, P2Fire0}} =
         case [C || {_, {_, true}} = C <- P2] ++ [C || {_, {true, _}} = C <- P2] of
             [First | _] -> First;
             [] -> hd(P2)
         end,
+    %% Under uniform loss the links among the other nodes stall too, while a
+    %% single faulty node leaves them quiet.
+    QuietOthers = fun(C) -> quiet_links(Config, [N || N <- Current, N =/= C]) end,
+    P2Quiet = QuietOthers(P2Candidate),
+    P2Holds = P2Holds0 andalso P2Quiet,
+    P2Fire = P2Fire0 andalso P2Quiet,
     ClusterWide = NumElevated >= maps:get(cluster_min_nodes, Config),
 
     %% P3 (bidirectional): the candidate's inbound is elevated, its own row
@@ -211,7 +220,8 @@ score(Config, Window, Nodes, Current) ->
     P3Holds =
         maps:get(P3Candidate, Med) >= BidirInbound andalso
             CandOwnOut >= BidirOutbound andalso
-            CandOwnOut - OthersOwnOutMax >= BidirMargin,
+            CandOwnOut - OthersOwnOutMax >= BidirMargin andalso
+            QuietOthers(P3Candidate),
     %% P3 waits for `MinSamples` samples of the candidate and for a usable row
     %% from every other node. Until then a node P3 would name is not reported
     %% as `cluster_wide`.
@@ -285,6 +295,18 @@ score(Config, Window, Nodes, Current) ->
          || N <- Nodes
         },
     #{verdict => Verdict, scores => Scores, path => Path}.
+
+%% Whether every link among `Nodes` has stalled at most `stall_max` times.
+%% A link that no observer reports stall counts for is taken as quiet.
+-spec quiet_links(map(), [node()]) -> boolean().
+quiet_links(Config, Nodes) ->
+    Stalls = maps:get(stalls, Config, #{}),
+    Max = maps:get(stall_max, Config),
+    Count = fun(Observer, Peer) -> maps:get(Peer, maps:get(Observer, Stalls, #{}), 0) end,
+    lists:all(
+        fun({A, B}) -> Count(A, B) + Count(B, A) =< Max end,
+        [{A, B} || A <- Nodes, B <- Nodes, A < B]
+    ).
 
 %% The candidate confidence applies only to the attributed suspect; every other
 %% node reads 0.0. Derived from the verdict, like suspected_for/2, so the two

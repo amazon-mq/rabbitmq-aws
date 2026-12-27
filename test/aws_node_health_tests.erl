@@ -328,6 +328,28 @@ firing_path_is_reported_test() ->
     ),
     ?assertEqual(cluster_wide, verdict(lists:duplicate(30, uniform(0.9)))).
 
+%% rmq0 leads every other node by P2's margin, as under uniform loss when
+%% one node's links happen to stall the most.
+uniform_leader() ->
+    #{
+        rmq0 => #{rmq1 => 1.0, rmq2 => 1.0},
+        rmq1 => #{rmq0 => 1.0, rmq2 => 0.5},
+        rmq2 => #{rmq0 => 1.0, rmq1 => 0.5}
+    }.
+
+stalled_verdict(Stalls) ->
+    Config = #{window => 30, stalls => Stalls},
+    maps:get(verdict, aws_node_health:analyze(Config, lists:duplicate(30, uniform_leader()))).
+
+stalls_between_the_other_nodes_stop_p2_and_p3_test() ->
+    ?assertEqual({suspect, rmq0}, stalled_verdict(#{})),
+    ?assertEqual({suspect, rmq0}, stalled_verdict(#{rmq1 => #{rmq2 => 1}})),
+    ?assertEqual(
+        {suspect, rmq0}, stalled_verdict(#{rmq0 => #{rmq1 => 5}, rmq1 => #{rmq0 => 5}})
+    ),
+    ?assertEqual(cluster_wide, stalled_verdict(#{rmq1 => #{rmq2 => 1}, rmq2 => #{rmq1 => 1}})),
+    ?assertEqual(cluster_wide, stalled_verdict(#{rmq2 => #{rmq1 => 2}})).
+
 uniform(P) ->
     #{
         rmq0 => #{rmq1 => P, rmq2 => P},
