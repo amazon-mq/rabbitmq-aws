@@ -155,8 +155,9 @@ The onset-via-P1 and sustained-via-P2 behaviours are pinned as regression guards
 Runs on RabbitMQ `v3.13.7`, OTP 26, three `m7g.large` nodes and the default settings, observed from every node:
 
 - 50% egress loss on one node: P1 named it within about 15 seconds of onset, and P2 took over about 73 seconds in. No healthy node was named. At 86 seconds a distribution link reached `net_tick_timeout` and the cluster partitioned, as described under fault injection
+- 50% egress loss on one node for 60 seconds, with 5% or 10% egress loss on the other two: P1 named it intermittently, and each of the other observers published it for between 19 and 43 of the 60 seconds. P2 and P3 never named it. No healthy node was named
 - Bidirectional 50% loss on one node for 75 seconds: P1 named it within about 10 seconds, P3 named it for a few seconds, and P2 held it for the rest of the fault. No healthy node was named
-- Uniform loss on every node for 75 seconds: at 30%, a healthy node was published as a suspect by at least one observer in each of five runs, by P2, P3 or both, between stretches of `cluster_wide`. At 20%, the verdict stayed `clean`. See [issue #268](https://github.com/amazon-mq/rabbitmq-aws/issues/268)
+- Uniform loss on every node for 75 seconds: at 30%, a healthy node was published as a suspect by another observer in six of nine runs logged from inside the nodes, by P2, P3 or both, between stretches of `cluster_wide`. At 20%, the verdict stayed `clean`. See [issue #268](https://github.com/amazon-mq/rabbitmq-aws/issues/268)
 - A rolling restart of all three nodes: `clean` on every observer throughout
 - 50% egress loss on one node for 45 seconds, then a restart of that node: it was named within about 10 seconds, the published suspect cleared within about 10 seconds of stopping the node, and it wasn't named again after it rejoined
 - After a fault is removed, the failure-detector probability falls slowly. One observer named the node for about 55 seconds after a bidirectional fault ended, and `cluster_wide` stayed published for up to about 30 seconds after uniform loss ended
