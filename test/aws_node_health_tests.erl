@@ -908,6 +908,26 @@ uniform_loss_then_fault_replay_test() ->
         replay(aws_node_health_fixtures:run3(), 3)
     ).
 
+%% Known gap: under background loss rmq0 is named for 38 of the 57 fault
+%% ticks, and named after its fault has ended in both runs.
+live_batch_fault_replay_test() ->
+    ?assertEqual(
+        [
+            {baseline, [{clean, 28}]},
+            {fault, [{clean, 9}, {?RMQ0, 5}, {clean, 4}, {?RMQ0, 31}, {clean, 6}, {?RMQ0, 2}]},
+            {clear, [{?RMQ0, 16}, {clean, 22}]}
+        ],
+        replay(aws_node_health_fixtures:background_loss_fault())
+    ),
+    ?assertEqual(
+        [
+            {baseline, [{clean, 29}]},
+            {fault, [{clean, 4}, {?RMQ0, 53}]},
+            {clear, [{?RMQ0, 24}, {clean, 11}]}
+        ],
+        replay(aws_node_health_fixtures:pinned_bidir_fault())
+    ).
+
 %% A fault that pins rmq0 at 1.0 from its onset crosses once.
 p1_names_a_node_pinned_since_one_crossing_test() ->
     S = fun(In) ->
