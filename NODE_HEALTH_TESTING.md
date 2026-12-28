@@ -33,7 +33,7 @@ begin
 end.
 ```
 
-Save the expression to a file on the observed node, for example `/tmp/nh_probe.erl`, and run it with `rabbitmqctl eval "$(cat /tmp/nh_probe.erl)"`. The result is the raw verdict before the worker's debounce, and the path that produced it.
+Save the expression to a file on the observed node, for example `/tmp/nh_probe.erl`, and run it with `rabbitmqctl eval "$(cat /tmp/nh_probe.erl)"`. The result is the raw verdict before the worker's debounce, and the path that produced it. It is scored again with the stall counts the worker holds at that moment, which peers may have replaced since the last tick, so it can differ from the verdict the worker computed.
 
 `rabbitmqctl` reaches the local node through the node's host name, so on a node with `netem` on its cluster interface the CLI loses packets too, and polls fail or arrive late. A degraded node can't be polled this way, and under uniform loss no node can. In those runs, log from inside the node instead. The expression below starts a process that writes the raw verdict, the path, the published verdict and each node's scores to a file once a second for `Secs` seconds. The record field positions are the same as in the probe, and the published verdict is field 13.
 

@@ -46,8 +46,8 @@
 -define(MAX_CONFIRM_TICKS, 10000).
 -define(DEFAULT_CLEAR_TICKS, 3).
 -define(MAX_CLEAR_TICKS, 10000).
-%% A peer's row that arrives this much later than `interval_ms` counts as a
-%% stall of the link from that peer.
+%% A peer's stall counts that arrive this much later than that peer's
+%% `interval_ms` count as a stall of the link from that peer.
 -define(STALL_MS, 1000).
 
 %% Main toggle. Default off: with the feature disabled the supervisor starts

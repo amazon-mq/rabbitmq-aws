@@ -81,9 +81,34 @@ own_stall_row_counts_stalls_in_the_window_test() ->
     Arrivals = #{b => {50000, 2000}, c => {44000, 2000}, d => {49500, 2000}},
     Stalls = #{b => [{49000, 2}, {4000, 1}], c => [{30000, 1}]},
     ?assertEqual(
-        {#{b => 2, c => 4, d => 0}, #{b => [{49000, 2}], c => [{30000, 1}]}},
+        {#{b => 2, c => 4, d => 0}, Arrivals, #{b => [{49000, 2}], c => [{30000, 1}]}},
         aws_node_health_worker:own_stall_row(50000, 45000, Arrivals, Stalls)
     ).
+
+%% A peer that stops sending stall counts but stays a member, such as one
+%% rolled back to a version without them, stalls only for the window.
+own_stall_row_drops_a_peer_silent_for_the_window_test() ->
+    Arrivals = #{b => {4000, 2000}, c => {49000, 2000}},
+    ?assertEqual(
+        {#{c => 0}, #{c => {49000, 2000}}, #{}},
+        aws_node_health_worker:own_stall_row(50000, 45000, Arrivals, #{})
+    ).
+
+nodedown_forgets_the_peer_arrivals_test() ->
+    Pid = stall_worker(3600000),
+    try
+        gen_server:cast(aws_node_health_worker, {peer_stalls, rmq2, #{}, 1}),
+        timer:sleep(300),
+        gen_server:cast(aws_node_health_worker, {peer_stalls, rmq2, #{}, 1}),
+        _ = sys:get_state(Pid),
+        ?assertMatch(#{rmq2 := _}, element(29, sys:get_state(Pid))),
+        ?assertMatch(#{rmq2 := _}, element(30, sys:get_state(Pid))),
+        Pid ! {nodedown, rmq2},
+        ?assertEqual(#{}, element(29, sys:get_state(Pid))),
+        ?assertEqual(#{}, element(30, sys:get_state(Pid)))
+    after
+        gen_server:stop(Pid)
+    end.
 
 valid_stall_row_test() ->
     ?assert(aws_node_health_worker:valid_stall_row(#{b => 0, c => 3})),
@@ -568,7 +593,7 @@ stall_worker(IntervalMs, Extra) ->
     Pid.
 
 cast_rows(Peers) ->
-    cast_rows(Peers, 100).
+    cast_rows(Peers, 1000).
 
 cast_rows(Peers, PeerIntervalMs) ->
     {_, Rmq1, Rmq2} = leader_rows(),
@@ -604,7 +629,7 @@ late_rows_between_the_other_nodes_stop_a_suspect_test() ->
     Send = fun(Peers, Ms) ->
         [
             begin
-                cast_rows(Peers),
+                cast_rows(Peers, 400),
                 timer:sleep(50)
             end
          || _ <- lists:seq(1, Ms div 50)
@@ -613,9 +638,9 @@ late_rows_between_the_other_nodes_stop_a_suspect_test() ->
     try
         Send([rmq1, rmq2], 500),
         ?assertEqual({suspect, rmq1}, published()),
-        Send([rmq1], 600),
+        Send([rmq1], 1500),
         Send([rmq1, rmq2], 200),
-        Send([rmq1], 600),
+        Send([rmq1], 1500),
         Send([rmq1, rmq2], 500),
         ?assertEqual(cluster_wide, published())
     after
@@ -636,14 +661,14 @@ gossiped_stalls_are_kept_for_the_stall_window_test() ->
         gen_server:stop(Pid)
     end.
 
-%% rmq2 ticks every 400 ms, so its rows are not late by its own interval,
+%% rmq2 ticks every 1000 ms, so its rows are not late by its own interval,
 %% though they are by this node's.
 late_is_judged_by_the_peer_interval_test() ->
     Pid = stall_worker(100),
     try
         [
             begin
-                cast_rows([rmq1, rmq2], 400),
+                cast_rows([rmq1, rmq2], 1000),
                 timer:sleep(350)
             end
          || _ <- lists:seq(1, 6)

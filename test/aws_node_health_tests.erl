@@ -21,7 +21,8 @@
 %% about 2.8 s at aten's default 100 ms heartbeat, so those replay at three 1 s
 %% ticks per snapshot. In `run1/0` and `oscillating_fault/0` the window is
 %% already full, so their rate is unknown and they replay at one tick per
-%% snapshot.
+%% snapshot. No stall counts are sent, so the stall check never stops P2 or
+%% P3.
 replay(Run) ->
     replay(Run, 1).
 
@@ -361,7 +362,23 @@ stalls_between_the_other_nodes_stop_p2_and_p3_test() ->
         {suspect, rmq0}, stalled_verdict(#{rmq1 => #{rmq2 => 1}, rmq2 => #{rmq1 => 1}})
     ),
     ?assertEqual(cluster_wide, stalled_verdict(#{rmq2 => #{rmq1 => 2}})),
-    ?assertEqual(cluster_wide, stalled_verdict(#{rmq1 => #{rmq2 => 2}})).
+    ?assertEqual(cluster_wide, stalled_verdict(#{rmq1 => #{rmq2 => 2}})),
+    ?assertEqual(
+        cluster_wide,
+        stalled_verdict(#{
+            rmq0 => #{rmq1 => 3, rmq2 => 3}, rmq1 => #{rmq0 => 3, rmq2 => 2}, rmq2 => #{rmq0 => 2}
+        })
+    ).
+
+%% A single faulty node on a congested background stalls each direction of its
+%% own links more than the background stalls the others.
+stalls_on_every_link_of_the_suspect_keep_p2_and_p3_test() ->
+    ?assertEqual(
+        {suspect, rmq0},
+        stalled_verdict(#{
+            rmq0 => #{rmq1 => 3, rmq2 => 3}, rmq1 => #{rmq0 => 3, rmq2 => 2}, rmq2 => #{rmq0 => 3}
+        })
+    ).
 
 uniform(P) ->
     #{
@@ -940,8 +957,27 @@ p1_names_a_node_pinned_since_one_crossing_test() ->
     Gap = #{rmq0 => #{rmq1 => 0.0, rmq2 => 0.0}, rmq1 => #{rmq2 => 0.0}, rmq2 => #{rmq1 => 0.0}},
     Pinned = fun(N) -> lists:duplicate(N, S(1.0)) ++ lists:duplicate(30 - N, S(0.0)) end,
     ?assertEqual({suspect, rmq0}, verdict(Pinned(3))),
+    ?assertMatch(
+        #{path := p1, scores := #{rmq0 := #{confidence := 0.5}}},
+        aws_node_health:analyze(#{window => 30}, Pinned(3))
+    ),
     ?assertEqual(clean, verdict(Pinned(2))),
     ?assertEqual(clean, verdict([S(1.0), Gap, S(1.0), S(1.0)] ++ lists:duplicate(26, S(0.0)))).
+
+%% A node that flapped once elsewhere in the window does not hide one pinned
+%% since its crossing, whichever name sorts first.
+p1_prefers_the_node_pinned_since_one_crossing_test() ->
+    S = fun(A, B) ->
+        #{
+            rmq0 => #{rmq1 => 0.0, rmq2 => B},
+            rmq1 => #{rmq0 => A, rmq2 => B},
+            rmq2 => #{rmq0 => A, rmq1 => 0.0}
+        }
+    end,
+    W =
+        lists:duplicate(4, S(0.0, 1.0)) ++ lists:duplicate(5, S(0.0, 0.0)) ++
+            [S(0.95, 0.0)] ++ lists:duplicate(20, S(0.0, 0.0)),
+    ?assertEqual({suspect, rmq2}, verdict(W)).
 
 %% P2 needs `extreme_frac` of the window at or above `extreme`.
 p2_extreme_fraction_boundary_test() ->
