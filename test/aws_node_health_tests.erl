@@ -112,7 +112,10 @@ p3_waits_for_half_the_window_test() ->
     ].
 
 verdict(Window) ->
-    maps:get(verdict, aws_node_health:analyze(#{window => 30}, Window)).
+    verdict(#{}, Window).
+
+verdict(Config, Window) ->
+    maps:get(verdict, aws_node_health:analyze(Config#{window => 30}, Window)).
 
 %% F's view of its peers must not make a fault that P3 does not name read as
 %% `cluster_wide`, whichever name F has.
@@ -276,9 +279,15 @@ p1_span_window(Others, Span, Older) ->
 %% not diluted by quiet history, and the span reaches the sample the oldest
 %% crossing starts from.
 p1_judges_the_other_nodes_over_the_crossing_span_test() ->
+    Strict = #{pristine_extreme_max => 0},
     ?assertEqual({suspect, rmq0}, verdict(p1_span_window(0.0, 3, 0.0))),
     ?assertEqual(clean, verdict(p1_span_window(0.3, 4, 0.0))),
-    ?assertEqual(clean, verdict(p1_span_window(0.0, 3, 0.95))).
+    ?assertEqual(clean, verdict(Strict, p1_span_window(0.0, 3, 0.95))).
+
+%% Light background loss puts a few of the other nodes' samples at `extreme`.
+p1_allows_a_few_extreme_samples_of_the_other_nodes_test() ->
+    ?assertEqual({suspect, rmq0}, verdict(p1_span_window(0.0, 3, 0.95))),
+    ?assertEqual(clean, verdict(p1_span_window(0.95, 3, 0.0))).
 
 %% A snapshot with no views of rmq0 sits inside its oldest crossing.
 p1_span_bridges_a_snapshot_without_views_test() ->
@@ -293,6 +302,7 @@ p1_span_bridges_a_snapshot_without_views_test() ->
     ?assertEqual(
         clean,
         verdict(
+            #{pristine_extreme_max => 0},
             [S(1.0, 0.0), S(0.0, 0.0), S(1.0, 0.0), Gap, S(0.0, 0.95)] ++
                 lists:duplicate(25, S(0.0, 0.0))
         )
@@ -874,7 +884,7 @@ oscillating_fault_replay_test() ->
         replay(aws_node_health_fixtures:oscillating_fault())
     ).
 
-%% Known gaps: rmq0 is named for 6 ticks at the onset of uniform 8% loss, the
+%% Known gaps: rmq0 is named for 8 ticks at the onset of uniform 8% loss, the
 %% faults under background loss are named late and only for part of the fault,
 %% rmq0 is named after its fault has ended, and no uniform loss phase is
 %% published as `cluster_wide`.
@@ -882,7 +892,7 @@ uniform_loss_then_fault_replay_test() ->
     ?assertEqual(
         [
             {baseline, [{clean, 15}]},
-            {uniform_8pct, [{clean, 17}, {?RMQ0, 6}, {clean, 52}]},
+            {uniform_8pct, [{clean, 17}, {?RMQ0, 8}, {clean, 50}]},
             {rmq0_40pct, [{clean, 34}, {?RMQ0, 7}, {clean, 37}]},
             {clear, [{clean, 1}, {?RMQ0, 17}, {clean, 48}]}
         ],
@@ -898,6 +908,21 @@ uniform_loss_then_fault_replay_test() ->
         replay(aws_node_health_fixtures:run3(), 3)
     ).
 
+%% A fault that pins rmq0 at 1.0 from its onset crosses once.
+p1_names_a_node_pinned_since_one_crossing_test() ->
+    S = fun(In) ->
+        #{
+            rmq0 => #{rmq1 => 0.0, rmq2 => 0.0},
+            rmq1 => #{rmq0 => In, rmq2 => 0.0},
+            rmq2 => #{rmq0 => In, rmq1 => 0.0}
+        }
+    end,
+    Gap = #{rmq0 => #{rmq1 => 0.0, rmq2 => 0.0}, rmq1 => #{rmq2 => 0.0}, rmq2 => #{rmq1 => 0.0}},
+    Pinned = fun(N) -> lists:duplicate(N, S(1.0)) ++ lists:duplicate(30 - N, S(0.0)) end,
+    ?assertEqual({suspect, rmq0}, verdict(Pinned(3))),
+    ?assertEqual(clean, verdict(Pinned(2))),
+    ?assertEqual(clean, verdict([S(1.0), Gap, S(1.0), S(1.0)] ++ lists:duplicate(26, S(0.0)))).
+
 %% P2 needs `extreme_frac` of the window at or above `extreme`.
 p2_extreme_fraction_boundary_test() ->
     Snapshot = fun(P) ->
@@ -910,8 +935,9 @@ p2_extreme_fraction_boundary_test() ->
     W = fun(High) ->
         lists:duplicate(High, Snapshot(0.92)) ++ lists:duplicate(30 - High, Snapshot(0.6))
     end,
-    ?assertEqual(?RMQ0, maps:get(verdict, aws_node_health:analyze(#{}, W(24)))),
-    ?assertEqual(clean, maps:get(verdict, aws_node_health:analyze(#{}, W(23)))).
+    Path = fun(High) -> maps:get(path, aws_node_health:analyze(#{}, W(High))) end,
+    ?assertEqual(p2, Path(24)),
+    ?assertEqual(p1, Path(23)).
 
 %% Score-shape checks: the boolean and confidence must agree with the verdict.
 

@@ -79,6 +79,12 @@ default_config() ->
         pristine => 0.05,
         %% P1: min upward crossings of `extreme` by the suspect within the window
         flap_min => 2,
+        %% P1: with one crossing, the suspect's newest samples that must all be
+        %% extreme
+        onset_sustain => 3,
+        %% P1: the other nodes' samples that may reach `extreme` since the
+        %% suspect's oldest crossing
+        pristine_extreme_max => 2,
         %% P2: fraction of the suspect's samples, over at least half the window,
         %% that are extreme
         extreme_frac => 0.8,
@@ -246,22 +252,34 @@ score(Config, Window, Nodes, Current) ->
     FlapMin = maps:get(flap_min, Config),
     %% The other nodes must be quiet for P1 to attribute. Their median is taken
     %% from the snapshot before the candidate's oldest crossing onwards, so quiet
-    %% history from before that does not dilute it, none of their samples there
-    %% may reach the extreme threshold, and they must flap fewer than `flap_min`
-    %% times over the whole window.
+    %% history from before that does not dilute it, at most
+    %% `pristine_extreme_max` of their samples there may reach the extreme
+    %% threshold, so that light background loss doesn't stop P1, and they must
+    %% flap fewer than `flap_min` times over the whole window.
     P1Span = lists:sublist(Entries, crossing_span(Entries, P1Candidate, Extreme, P1Sampler)),
     OthersSampler = peer_sampler(P1Candidate),
     P1OthersPristine = lists:all(
         fun(N) ->
             Series = without_departures(P1Span, N, OthersSampler, Extreme),
             median_or_zero(Series) < Pristine andalso
-                lists:all(fun(V) -> V < Extreme end, Series) andalso
+                length([V || V <- Series, V >= Extreme]) =<
+                    maps:get(pristine_extreme_max, Config) andalso
                 flap_count(without_departures(Entries, N, OthersSampler, Extreme), Extreme) <
                     FlapMin
         end,
         P1Others
     ),
-    P1Fire = P1OthersPristine andalso maps:get(P1Candidate, P1Flaps) >= FlapMin,
+    %% A fault that pins the candidate at the extreme threshold from its onset
+    %% crosses once, so one crossing is enough once the candidate is extreme in
+    %% each of the newest `onset_sustain` snapshots.
+    Sustain = maps:get(onset_sustain, Config),
+    P1Newest = inbound_series(lists:sublist(Entries, Sustain), P1Candidate, P1Sampler),
+    P1Sustained =
+        length(P1Newest) =:= Sustain andalso lists:all(fun(V) -> V >= Extreme end, P1Newest),
+    P1Flapped = maps:get(P1Candidate, P1Flaps),
+    P1Fire =
+        P1OthersPristine andalso
+            (P1Flapped >= FlapMin orelse (P1Flapped >= 1 andalso P1Sustained)),
 
     %% Verdict and confidence are tied together: each firing path publishes its
     %% own candidate and its own confidence, so a suspect's confidence always
