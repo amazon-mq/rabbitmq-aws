@@ -106,8 +106,9 @@ default_config() ->
         %% outbound clearly dominates. This relative test replaces an absolute
         %% one, which flickered false-positive at borderline uniform loss.
         bidir_margin => 0.2,
-        %% P2 and P3 name a node only when the links among the other nodes
-        %% have stalled at most this many times, as counted by the worker
+        %% P2 and P3 name a node only when each direction of the links among
+        %% the other nodes has stalled at most this many times, as counted by
+        %% the worker
         stall_max => 1
     }.
 
@@ -296,16 +297,15 @@ score(Config, Window, Nodes, Current) ->
         },
     #{verdict => Verdict, scores => Scores, path => Path}.
 
-%% Whether every link among `Nodes` has stalled at most `stall_max` times.
-%% A link that no observer reports stall counts for is taken as quiet.
+%% Whether each direction of every link among `Nodes` has stalled at most
+%% `stall_max` times. A direction without stall counts is taken as quiet.
 -spec quiet_links(map(), [node()]) -> boolean().
 quiet_links(Config, Nodes) ->
     Stalls = maps:get(stalls, Config, #{}),
     Max = maps:get(stall_max, Config),
-    Count = fun(Observer, Peer) -> maps:get(Peer, maps:get(Observer, Stalls, #{}), 0) end,
     lists:all(
-        fun({A, B}) -> Count(A, B) + Count(B, A) =< Max end,
-        [{A, B} || A <- Nodes, B <- Nodes, A < B]
+        fun({Observer, Peer}) -> maps:get(Peer, maps:get(Observer, Stalls, #{}), 0) =< Max end,
+        [{A, B} || A <- Nodes, B <- Nodes, A =/= B]
     ).
 
 %% The candidate confidence applies only to the attributed suspect; every other

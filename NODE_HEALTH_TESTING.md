@@ -24,12 +24,12 @@ The published `suspected` and `confidence` gauges do not say which of P1, P2 or 
 `aws_node_health:analyze/2` reports the path that fired under the `path` key: `p1`, `p2`, `p3`, or `none` when no node is named. The worker's `#state{}` holds the live window and the analysis config, reachable with `sys:get_state/1`, so the probe below runs the real `analyze/2` against them.
 
 > [!NOTE]
-> The probe reads `#state{}` fields positionally: the window is field 7 and the analysis config is field 11 as of this writing. Confirm these indices against `aws_node_health_worker.erl` if the record layout changes.
+> The probe reads `#state{}` fields positionally: the window is field 7, the analysis config is field 11 and the stall counts are field 31 as of this writing. Confirm these indices against `aws_node_health_worker.erl` if the record layout changes.
 
 ```erlang
 begin
   S = sys:get_state(aws_node_health_worker),
-  maps:with([verdict, path, scores], aws_node_health:analyze(element(11, S), element(7, S)))
+  maps:with([verdict, path, scores], aws_node_health:analyze((element(11, S))#{stalls => maps:map(fun(_, {_, R}) -> R end, element(31, S))}, element(7, S)))
 end.
 ```
 
@@ -50,7 +50,7 @@ begin
         true ->
           Line = try
             S = sys:get_state(aws_node_health_worker, 1500),
-            Raw = aws_node_health:analyze(element(11, S), element(7, S)),
+            Raw = aws_node_health:analyze((element(11, S))#{stalls => maps:map(fun(_, {_, R}) -> R end, element(31, S))}, element(7, S)),
             io_lib:format("~w ~w ~w ~w", [maps:get(verdict, Raw), maps:get(path, Raw), maps:get(verdict, element(13, S)), maps:get(scores, Raw)])
           catch C:E -> io_lib:format("error ~w:~w", [C, E]) end,
           io:format(Fd, "~B ~s~n", [Now, Line]),

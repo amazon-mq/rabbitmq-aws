@@ -347,8 +347,11 @@ stalls_between_the_other_nodes_stop_p2_and_p3_test() ->
     ?assertEqual(
         {suspect, rmq0}, stalled_verdict(#{rmq0 => #{rmq1 => 5}, rmq1 => #{rmq0 => 5}})
     ),
-    ?assertEqual(cluster_wide, stalled_verdict(#{rmq1 => #{rmq2 => 1}, rmq2 => #{rmq1 => 1}})),
-    ?assertEqual(cluster_wide, stalled_verdict(#{rmq2 => #{rmq1 => 2}})).
+    ?assertEqual(
+        {suspect, rmq0}, stalled_verdict(#{rmq1 => #{rmq2 => 1}, rmq2 => #{rmq1 => 1}})
+    ),
+    ?assertEqual(cluster_wide, stalled_verdict(#{rmq2 => #{rmq1 => 2}})),
+    ?assertEqual(cluster_wide, stalled_verdict(#{rmq1 => #{rmq2 => 2}})).
 
 uniform(P) ->
     #{

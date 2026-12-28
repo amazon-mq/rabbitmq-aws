@@ -99,7 +99,13 @@ stall_window_ms() ->
             T when is_integer(T) -> T;
             ignored -> 60
         end,
-    Intensity = application:get_env(kernel, net_tickintensity, 4),
+    %% `net_kernel` raises an intensity below 4 or a non-integer to 4, and caps
+    %% it at 1000.
+    Intensity =
+        case application:get_env(kernel, net_tickintensity, 4) of
+            I when is_integer(I), I >= 4 -> min(I, 1000);
+            _ -> 4
+        end,
     max(1000, TickTime * 1000 * (Intensity - 1) div Intensity).
 
 %% The environment-derived settings the worker needs: the numeric knobs plus
