@@ -101,3 +101,20 @@ worker_config_has_expected_defaults_test() ->
     ?assertEqual(30, maps:get(window_max, Config)),
     ?assertEqual(5, maps:get(stale_ticks, Config)),
     ?assert(is_map(maps:get(analysis, Config))).
+
+stall_window_follows_net_tickintensity_test() ->
+    Window = fun(Intensity) ->
+        application:set_env(kernel, net_tickintensity, Intensity),
+        try
+            aws_node_health_config:stall_window_ms()
+        after
+            application:unset_env(kernel, net_tickintensity)
+        end
+    end,
+    ?assertEqual(45000, aws_node_health_config:stall_window_ms()),
+    ?assertEqual(45000, Window(4)),
+    ?assertEqual(48000, Window(5)),
+    ?assertEqual(45000, Window(0)),
+    ?assertEqual(45000, Window(2)),
+    ?assertEqual(45000, Window(4.0)),
+    ?assertEqual(59940, Window(5000)).

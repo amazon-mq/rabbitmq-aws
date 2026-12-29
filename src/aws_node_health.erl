@@ -27,7 +27,8 @@
 %%      each burst and falls back between them. A fraction-of-time-above-a-
 %%      threshold measure starves on that low duty cycle, but each burst still
 %%      produces a fresh upward crossing. The tell is that the rest of the
-%%      cluster stays quiet while one node keeps spiking.
+%%      cluster stays quiet while one node keeps spiking. A suspect that crosses
+%%      once and stays extreme for `onset_sustain` snapshots is also named.
 %%   P2 (extreme): the suspect is extreme for most of the window AND leads the
 %%      next node by a wide margin. This catches a sustained fault that pins the
 %%      probability high (verified in vivo: continuous ~48% loss keeps the
@@ -79,6 +80,12 @@ default_config() ->
         pristine => 0.05,
         %% P1: min upward crossings of `extreme` by the suspect within the window
         flap_min => 2,
+        %% P1: with one crossing, the newest snapshots in which the suspect must
+        %% be extreme
+        onset_sustain => 3,
+        %% P1: the other nodes' samples that may reach `extreme` since the
+        %% suspect's oldest crossing
+        pristine_extreme_max => 2,
         %% P2: fraction of the suspect's samples, over at least half the window,
         %% that are extreme
         extreme_frac => 0.8,
@@ -105,7 +112,11 @@ default_config() ->
         %% peer (the culprit) high and the other low, so the culprit's own
         %% outbound clearly dominates. This relative test replaces an absolute
         %% one, which flickered false-positive at borderline uniform loss.
-        bidir_margin => 0.2
+        bidir_margin => 0.2,
+        %% P2 and P3 name a node unless a direction of a link among the other
+        %% nodes has stalled more than this many times, and no more than a
+        %% direction of the node's own links, as counted by the worker
+        stall_max => 1
     }.
 
 -spec analyze(map(), [snapshot()]) -> result().
@@ -188,11 +199,17 @@ score(Config, Window, Nodes, Current) ->
      || N <- Current, maps:get(N, FracExtreme) >= maps:get(extreme_frac, Config)
     ]),
     P2 = [{T, p2_check(T, Current, Entries, Med, FracExtreme, Config)} || T <- P2Tried],
-    {P2Candidate, {P2Holds, P2Fire}} =
+    {P2Candidate, {P2Holds0, P2Fire0}} =
         case [C || {_, {_, true}} = C <- P2] ++ [C || {_, {true, _}} = C <- P2] of
             [First | _] -> First;
             [] -> hd(P2)
         end,
+    %% Under uniform loss the links among the other nodes stall too, while a
+    %% single faulty node stalls each direction of its own links more.
+    QuietOthers = fun(C) -> not stalls_alike(Config, C, Current) end,
+    P2Quiet = QuietOthers(P2Candidate),
+    P2Holds = P2Holds0 andalso P2Quiet,
+    P2Fire = P2Fire0 andalso P2Quiet,
     ClusterWide = NumElevated >= maps:get(cluster_min_nodes, Config),
 
     %% P3 (bidirectional): the candidate's inbound is elevated, its own row
@@ -211,7 +228,8 @@ score(Config, Window, Nodes, Current) ->
     P3Holds =
         maps:get(P3Candidate, Med) >= BidirInbound andalso
             CandOwnOut >= BidirOutbound andalso
-            CandOwnOut - OthersOwnOutMax >= BidirMargin,
+            CandOwnOut - OthersOwnOutMax >= BidirMargin andalso
+            QuietOthers(P3Candidate),
     %% P3 waits for `MinSamples` samples of the candidate and for a usable row
     %% from every other node. Until then a node P3 would name is not reported
     %% as `cluster_wide`.
@@ -229,28 +247,53 @@ score(Config, Window, Nodes, Current) ->
     %% observer. The other nodes are judged on every view.
     P1Sampler = p1_sampler(Extreme),
     P1Flaps = #{N => flap_count(inbound_series(Entries, N, P1Sampler), Extreme) || N <- Current},
-    P1Candidate = argmax_by(Current, P1Flaps),
+    %% A fault that pins a node at the extreme threshold from its onset crosses
+    %% once, so one crossing is enough once the node is extreme in each of the
+    %% newest `onset_sustain` snapshots. Among nodes with as many flaps, such a
+    %% node is the candidate.
+    Sustain = maps:get(onset_sustain, Config),
+    Sustained =
+        #{
+            N => begin
+                Newest = inbound_series(lists:sublist(Entries, Sustain), N, P1Sampler),
+                length(Newest) =:= Sustain andalso lists:all(fun(V) -> V >= Extreme end, Newest)
+            end
+         || N <- Current
+        },
+    P1Candidate = argmax_by(
+        Current,
+        #{
+            N => 2 * maps:get(N, P1Flaps) + bool_to_int(maps:get(N, Sustained))
+         || N <- Current
+        }
+    ),
     P1Others = [N || N <- Current, N =/= P1Candidate],
     Pristine = maps:get(pristine, Config),
     FlapMin = maps:get(flap_min, Config),
     %% The other nodes must be quiet for P1 to attribute. Their median is taken
     %% from the snapshot before the candidate's oldest crossing onwards, so quiet
-    %% history from before that does not dilute it, none of their samples there
-    %% may reach the extreme threshold, and they must flap fewer than `flap_min`
-    %% times over the whole window.
+    %% history from before that does not dilute it, at most
+    %% `pristine_extreme_max` of their samples there may reach the extreme
+    %% threshold, so that light background loss doesn't stop P1, and they must
+    %% flap fewer than `flap_min` times over the whole window.
     P1Span = lists:sublist(Entries, crossing_span(Entries, P1Candidate, Extreme, P1Sampler)),
     OthersSampler = peer_sampler(P1Candidate),
     P1OthersPristine = lists:all(
         fun(N) ->
             Series = without_departures(P1Span, N, OthersSampler, Extreme),
             median_or_zero(Series) < Pristine andalso
-                lists:all(fun(V) -> V < Extreme end, Series) andalso
+                length([V || V <- Series, V >= Extreme]) =<
+                    maps:get(pristine_extreme_max, Config) andalso
                 flap_count(without_departures(Entries, N, OthersSampler, Extreme), Extreme) <
                     FlapMin
         end,
         P1Others
     ),
-    P1Fire = P1OthersPristine andalso maps:get(P1Candidate, P1Flaps) >= FlapMin,
+    P1Flapped = maps:get(P1Candidate, P1Flaps),
+    P1Fire =
+        P1OthersPristine andalso
+            (P1Flapped >= FlapMin orelse
+                (P1Flapped >= 1 andalso maps:get(P1Candidate, Sustained))),
 
     %% Verdict and confidence are tied together: each firing path publishes its
     %% own candidate and its own confidence, so a suspect's confidence always
@@ -268,7 +311,7 @@ score(Config, Window, Nodes, Current) ->
                 (not P3Holds orelse P1Candidate =:= P3Candidate) ->
                 {
                     {suspect, P1Candidate},
-                    min(1.0, maps:get(P1Candidate, P1Flaps) / (2 * FlapMin)),
+                    min(1.0, max(P1Flapped, FlapMin) / (2 * FlapMin)),
                     p1
                 };
             true ->
@@ -285,6 +328,22 @@ score(Config, Window, Nodes, Current) ->
          || N <- Nodes
         },
     #{verdict => Verdict, scores => Scores, path => Path}.
+
+%% Whether a direction of a link among the nodes other than `Candidate` has
+%% stalled more than `stall_max` times, and a direction of one of the
+%% candidate's links has stalled no more than that. A direction without stall
+%% counts has not stalled.
+-spec stalls_alike(map(), node(), [node()]) -> boolean().
+stalls_alike(Config, Candidate, Nodes) ->
+    Stalls = maps:get(stalls, Config, #{}),
+    Count = fun({Observer, Peer}) -> maps:get(Peer, maps:get(Observer, Stalls, #{}), 0) end,
+    Others = [N || N <- Nodes, N =/= Candidate],
+    OthersMax = lists:max([0 | [Count({A, B}) || A <- Others, B <- Others, A =/= B]]),
+    OthersMax > maps:get(stall_max, Config) andalso
+        lists:min([Count(D) || N <- Others, D <- [{Candidate, N}, {N, Candidate}]]) =< OthersMax.
+
+bool_to_int(true) -> 1;
+bool_to_int(false) -> 0.
 
 %% The candidate confidence applies only to the attributed suspect; every other
 %% node reads 0.0. Derived from the verdict, like suspected_for/2, so the two
@@ -530,8 +589,8 @@ frac_at_least(Series, Threshold, Denom) ->
 %% crossing per loss burst -- the probability falls back between bursts and
 %% re-crosses on the next -- so this holds up where a fraction-of-time-above-
 %% threshold measure starves on the low duty cycle. A sustained fault instead
-%% pins the signal high and produces no crossings after the first, which is why
-%% P2 (fraction extreme) covers that case separately.
+%% pins the signal high and produces no crossings after the first, so P1 names
+%% it through `onset_sustain` until P2 (fraction extreme) holds it.
 -spec flap_count([float()], number()) -> non_neg_integer().
 flap_count(Series, Threshold) ->
     %% Series is newest-first (push_window/3 prepends); up-crossing counting is

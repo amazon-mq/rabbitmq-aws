@@ -21,6 +21,7 @@
     stale_ticks/0,
     confirm_ticks/0,
     clear_ticks/0,
+    stall_window_ms/0,
     worker_config/0
 ]).
 
@@ -45,6 +46,9 @@
 -define(MAX_CONFIRM_TICKS, 10000).
 -define(DEFAULT_CLEAR_TICKS, 3).
 -define(MAX_CLEAR_TICKS, 10000).
+%% A peer's stall counts that arrive this much later than that peer's
+%% `interval_ms` count as a stall of the link from that peer.
+-define(STALL_MS, 1000).
 
 %% Main toggle. Default off: with the feature disabled the supervisor starts
 %% no worker and registers no metrics.
@@ -85,6 +89,25 @@ confirm_ticks() ->
 clear_ticks() ->
     get_int(node_health_clear_ticks, ?DEFAULT_CLEAR_TICKS, ?MAX_CLEAR_TICKS).
 
+%% Stalls are counted over the earliest time at which a silent distribution
+%% link can reach `net_tick_timeout`.
+-spec stall_window_ms() -> pos_integer().
+stall_window_ms() ->
+    TickTime =
+        case net_kernel:get_net_ticktime() of
+            {ongoing_change_to, T} -> T;
+            T when is_integer(T) -> T;
+            ignored -> 60
+        end,
+    %% `net_kernel` raises an intensity below 4 or a non-integer to 4, and caps
+    %% it at 1000.
+    Intensity =
+        case application:get_env(kernel, net_tickintensity, 4) of
+            I when is_integer(I), I >= 4 -> min(I, 1000);
+            _ -> 4
+        end,
+    max(1000, TickTime * 1000 * (Intensity - 1) div Intensity).
+
 %% The environment-derived settings the worker needs: the numeric knobs plus
 %% the scoring thresholds. The worker layers its own runtime defaults (local
 %% node, peer list, sampler) beneath this.
@@ -96,6 +119,8 @@ worker_config() ->
         stale_ticks => stale_ticks(),
         confirm_ticks => confirm_ticks(),
         clear_ticks => clear_ticks(),
+        stall_ms => ?STALL_MS,
+        stall_window_ms => stall_window_ms(),
         analysis => aws_node_health:default_config()
     }.
 

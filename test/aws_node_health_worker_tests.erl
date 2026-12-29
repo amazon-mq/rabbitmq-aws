@@ -60,6 +60,62 @@ valid_row_rejects_out_of_range_and_bad_keys_test() ->
     ?assertNot(aws_node_health_worker:valid_row(#{<<"rmq0">> => 0.5})),
     ?assertNot(aws_node_health_worker:valid_row(#{{rmq, 0} => 0.5})).
 
+note_arrival_weights_a_stall_by_how_late_it_is_test() ->
+    Note = fun(From, Now, {A, S}) ->
+        aws_node_health_worker:note_arrival(From, Now, 2000, A, S)
+    end,
+    S1 = Note(b, 1000, {#{}, #{}}),
+    S2 = Note(b, 3000, S1),
+    S3 = Note(b, 5001, S2),
+    S4 = Note(b, 11001, S3),
+    S5 = Note(c, 12000, S4),
+    ?assertEqual({#{b => {1000, 2000}}, #{}}, S1),
+    ?assertEqual({#{b => {3000, 2000}}, #{}}, S2),
+    ?assertEqual({#{b => {5001, 2000}}, #{b => [{5001, 1}]}}, S3),
+    ?assertEqual({#{b => {11001, 2000}}, #{b => [{11001, 3}, {5001, 1}]}}, S4),
+    ?assertEqual(
+        {#{b => {11001, 2000}, c => {12000, 2000}}, #{b => [{11001, 3}, {5001, 1}]}}, S5
+    ).
+
+own_stall_row_counts_stalls_in_the_window_test() ->
+    Arrivals = #{b => {50000, 2000}, c => {44000, 2000}, d => {49500, 2000}},
+    Stalls = #{b => [{49000, 2}, {4000, 1}], c => [{30000, 1}]},
+    ?assertEqual(
+        {#{b => 2, c => 4, d => 0}, Arrivals, #{b => [{49000, 2}], c => [{30000, 1}]}},
+        aws_node_health_worker:own_stall_row(50000, 45000, Arrivals, Stalls)
+    ).
+
+%% A peer that stops sending stall counts but stays a member, such as one
+%% rolled back to a version without them, stalls only for the window.
+own_stall_row_drops_a_peer_silent_for_the_window_test() ->
+    Arrivals = #{b => {4000, 2000}, c => {49000, 2000}},
+    ?assertEqual(
+        {#{c => 0}, #{c => {49000, 2000}}, #{}},
+        aws_node_health_worker:own_stall_row(50000, 45000, Arrivals, #{})
+    ).
+
+nodedown_forgets_the_peer_arrivals_test() ->
+    Pid = stall_worker(3600000),
+    try
+        gen_server:cast(aws_node_health_worker, {peer_stalls, rmq2, #{}, 1}),
+        timer:sleep(300),
+        gen_server:cast(aws_node_health_worker, {peer_stalls, rmq2, #{}, 1}),
+        _ = sys:get_state(Pid),
+        ?assertMatch(#{rmq2 := _}, element(29, sys:get_state(Pid))),
+        ?assertMatch(#{rmq2 := _}, element(30, sys:get_state(Pid))),
+        Pid ! {nodedown, rmq2},
+        ?assertEqual(#{}, element(29, sys:get_state(Pid))),
+        ?assertEqual(#{}, element(30, sys:get_state(Pid)))
+    after
+        gen_server:stop(Pid)
+    end.
+
+valid_stall_row_test() ->
+    ?assert(aws_node_health_worker:valid_stall_row(#{b => 0, c => 3})),
+    ?assertNot(aws_node_health_worker:valid_stall_row(#{b => -1})),
+    ?assertNot(aws_node_health_worker:valid_stall_row(#{b => 0.5})),
+    ?assertNot(aws_node_health_worker:valid_stall_row(#{"b" => 1})).
+
 push_window_keeps_most_recent_first_and_trims_test() ->
     Snap = fun(N) -> #{tag => N} end,
     Window = lists:foldl(
@@ -511,6 +567,134 @@ gossip_casts_the_own_row_to_peers_test() ->
         receive
             {trace, Pid, send, {'$gen_cast', {peer_row, _, _}}, Other} ->
                 error({extra_gossip, Other})
+        after 100 -> ok
+        end
+    after
+        catch erlang:trace(Pid, false, [send]),
+        catch gen_server:stop(Pid)
+    end.
+
+%% rmq1 leads by P2's margin, as under uniform loss.
+leader_rows() ->
+    {#{rmq1 => 1.0, rmq2 => 0.5}, #{rmq0 => 1.0, rmq2 => 1.0}, #{rmq1 => 1.0, rmq0 => 0.5}}.
+
+stall_worker(IntervalMs) ->
+    stall_worker(IntervalMs, #{}).
+
+stall_worker(IntervalMs, Extra) ->
+    {Own, _, _} = leader_rows(),
+    Cfg = maps:merge(
+        (worker_config(fun() -> Own end))#{
+            interval_ms => IntervalMs, stall_ms => 200, stall_window_ms => 45000
+        },
+        Extra
+    ),
+    {ok, Pid} = aws_node_health_worker:start_link(Cfg),
+    Pid.
+
+cast_rows(Peers) ->
+    cast_rows(Peers, 1000).
+
+cast_rows(Peers, PeerIntervalMs) ->
+    {_, Rmq1, Rmq2} = leader_rows(),
+    Rows = #{rmq1 => Rmq1, rmq2 => Rmq2},
+    [
+        begin
+            gen_server:cast(aws_node_health_worker, {peer_row, P, maps:get(P, Rows)}),
+            gen_server:cast(aws_node_health_worker, {peer_stalls, P, #{}, PeerIntervalMs})
+        end
+     || P <- Peers
+    ].
+
+published() ->
+    [aws_node_health_worker:refresh() || _ <- lists:seq(1, 4)],
+    {_, Latest} = aws_node_health_worker:report(),
+    maps:get(verdict, Latest).
+
+gossiped_stalls_between_the_other_nodes_stop_a_suspect_test() ->
+    Pid = stall_worker(3600000),
+    try
+        cast_rows([rmq1, rmq2]),
+        ?assertEqual({suspect, rmq1}, published()),
+        gen_server:cast(
+            aws_node_health_worker, {peer_stalls, rmq2, #{rmq0 => 2, rmq1 => 0}, 3600000}
+        ),
+        ?assertEqual(cluster_wide, published())
+    after
+        gen_server:stop(Pid)
+    end.
+
+late_rows_between_the_other_nodes_stop_a_suspect_test() ->
+    Pid = stall_worker(100),
+    Send = fun(Peers, Ms) ->
+        [
+            begin
+                cast_rows(Peers, 400),
+                timer:sleep(50)
+            end
+         || _ <- lists:seq(1, Ms div 50)
+        ]
+    end,
+    try
+        Send([rmq1, rmq2], 500),
+        ?assertEqual({suspect, rmq1}, published()),
+        Send([rmq1], 1500),
+        Send([rmq1, rmq2], 200),
+        Send([rmq1], 1500),
+        Send([rmq1, rmq2], 500),
+        ?assertEqual(cluster_wide, published())
+    after
+        gen_server:stop(Pid)
+    end.
+
+gossiped_stalls_are_kept_for_the_stall_window_test() ->
+    {_, Rmq1, Rmq2} = leader_rows(),
+    Pid = stall_worker(3600000, #{stale_ticks => 5, stall_window_ms => 36000000}),
+    try
+        cast_rows([rmq1, rmq2], 3600000),
+        gen_server:cast(aws_node_health_worker, {peer_stalls, rmq2, #{rmq0 => 2}, 3600000}),
+        ?assertEqual(cluster_wide, published()),
+        gen_server:cast(aws_node_health_worker, {peer_row, rmq1, Rmq1}),
+        gen_server:cast(aws_node_health_worker, {peer_row, rmq2, Rmq2}),
+        ?assertEqual(cluster_wide, published())
+    after
+        gen_server:stop(Pid)
+    end.
+
+%% rmq2 ticks every 1000 ms, so its rows are not late by its own interval,
+%% though they are by this node's.
+late_is_judged_by_the_peer_interval_test() ->
+    Pid = stall_worker(100),
+    try
+        [
+            begin
+                cast_rows([rmq1, rmq2], 1000),
+                timer:sleep(350)
+            end
+         || _ <- lists:seq(1, 6)
+        ],
+        ?assertEqual({suspect, rmq1}, published())
+    after
+        gen_server:stop(Pid)
+    end.
+
+failed_sample_still_gossips_stalls_test() ->
+    Cfg = (worker_config(fun() -> unavailable end))#{
+        peers_fun => fun() -> [node()] end, stall_ms => 200, stall_window_ms => 45000
+    },
+    {ok, Pid} = aws_node_health_worker:start_link(Cfg),
+    unlink(Pid),
+    try
+        erlang:trace(Pid, true, [send]),
+        _ = aws_node_health_worker:refresh(),
+        receive
+            {trace, Pid, send, {'$gen_cast', {peer_stalls, rmq0, #{}, 3600000}}, To} ->
+                ?assertEqual({aws_node_health_worker, node()}, To)
+        after 1000 -> error(no_stalls_gossip)
+        end,
+        receive
+            {trace, Pid, send, {'$gen_cast', {peer_row, _, _}}, Dest} ->
+                error({row_gossiped_to, Dest})
         after 100 -> ok
         end
     after

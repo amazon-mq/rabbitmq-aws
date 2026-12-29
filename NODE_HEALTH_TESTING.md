@@ -24,16 +24,16 @@ The published `suspected` and `confidence` gauges do not say which of P1, P2 or 
 `aws_node_health:analyze/2` reports the path that fired under the `path` key: `p1`, `p2`, `p3`, or `none` when no node is named. The worker's `#state{}` holds the live window and the analysis config, reachable with `sys:get_state/1`, so the probe below runs the real `analyze/2` against them.
 
 > [!NOTE]
-> The probe reads `#state{}` fields positionally: the window is field 7 and the analysis config is field 11 as of this writing. Confirm these indices against `aws_node_health_worker.erl` if the record layout changes.
+> The probe reads `#state{}` fields positionally: the window is field 7, the analysis config is field 11 and the stall counts are field 31 as of this writing. Confirm these indices against `aws_node_health_worker.erl` if the record layout changes.
 
 ```erlang
 begin
   S = sys:get_state(aws_node_health_worker),
-  maps:with([verdict, path, scores], aws_node_health:analyze(element(11, S), element(7, S)))
+  maps:with([verdict, path, scores], aws_node_health:analyze((element(11, S))#{stalls => maps:map(fun(_, {_, R}) -> R end, element(31, S))}, element(7, S)))
 end.
 ```
 
-Save the expression to a file on the observed node, for example `/tmp/nh_probe.erl`, and run it with `rabbitmqctl eval "$(cat /tmp/nh_probe.erl)"`. The result is the raw verdict before the worker's debounce, and the path that produced it.
+Save the expression to a file on the observed node, for example `/tmp/nh_probe.erl`, and run it with `rabbitmqctl eval "$(cat /tmp/nh_probe.erl)"`. The result is the raw verdict before the worker's debounce, and the path that produced it. It is scored again with the stall counts the worker holds at that moment, which peers may have replaced since the last tick, so it can differ from the verdict the worker computed.
 
 `rabbitmqctl` reaches the local node through the node's host name, so on a node with `netem` on its cluster interface the CLI loses packets too, and polls fail or arrive late. A degraded node can't be polled this way, and under uniform loss no node can. In those runs, log from inside the node instead. The expression below starts a process that writes the raw verdict, the path, the published verdict and each node's scores to a file once a second for `Secs` seconds. The record field positions are the same as in the probe, and the published verdict is field 13.
 
@@ -50,7 +50,7 @@ begin
         true ->
           Line = try
             S = sys:get_state(aws_node_health_worker, 1500),
-            Raw = aws_node_health:analyze(element(11, S), element(7, S)),
+            Raw = aws_node_health:analyze((element(11, S))#{stalls => maps:map(fun(_, {_, R}) -> R end, element(31, S))}, element(7, S)),
             io_lib:format("~w ~w ~w ~w", [maps:get(verdict, Raw), maps:get(path, Raw), maps:get(verdict, element(13, S)), maps:get(scores, Raw)])
           catch C:E -> io_lib:format("error ~w:~w", [C, E]) end,
           io:format(Fd, "~B ~s~n", [Now, Line]),

@@ -21,7 +21,8 @@
 %% about 2.8 s at aten's default 100 ms heartbeat, so those replay at three 1 s
 %% ticks per snapshot. In `run1/0` and `oscillating_fault/0` the window is
 %% already full, so their rate is unknown and they replay at one tick per
-%% snapshot.
+%% snapshot. No stall counts are sent, so the stall check never stops P2 or
+%% P3.
 replay(Run) ->
     replay(Run, 1).
 
@@ -112,7 +113,10 @@ p3_waits_for_half_the_window_test() ->
     ].
 
 verdict(Window) ->
-    maps:get(verdict, aws_node_health:analyze(#{window => 30}, Window)).
+    verdict(#{}, Window).
+
+verdict(Config, Window) ->
+    maps:get(verdict, aws_node_health:analyze(Config#{window => 30}, Window)).
 
 %% F's view of its peers must not make a fault that P3 does not name read as
 %% `cluster_wide`, whichever name F has.
@@ -276,9 +280,15 @@ p1_span_window(Others, Span, Older) ->
 %% not diluted by quiet history, and the span reaches the sample the oldest
 %% crossing starts from.
 p1_judges_the_other_nodes_over_the_crossing_span_test() ->
+    Strict = #{pristine_extreme_max => 0},
     ?assertEqual({suspect, rmq0}, verdict(p1_span_window(0.0, 3, 0.0))),
     ?assertEqual(clean, verdict(p1_span_window(0.3, 4, 0.0))),
-    ?assertEqual(clean, verdict(p1_span_window(0.0, 3, 0.95))).
+    ?assertEqual(clean, verdict(Strict, p1_span_window(0.0, 3, 0.95))).
+
+%% Light background loss puts a few of the other nodes' samples at `extreme`.
+p1_allows_a_few_extreme_samples_of_the_other_nodes_test() ->
+    ?assertEqual({suspect, rmq0}, verdict(p1_span_window(0.0, 3, 0.95))),
+    ?assertEqual(clean, verdict(p1_span_window(0.95, 3, 0.0))).
 
 %% A snapshot with no views of rmq0 sits inside its oldest crossing.
 p1_span_bridges_a_snapshot_without_views_test() ->
@@ -293,6 +303,7 @@ p1_span_bridges_a_snapshot_without_views_test() ->
     ?assertEqual(
         clean,
         verdict(
+            #{pristine_extreme_max => 0},
             [S(1.0, 0.0), S(0.0, 0.0), S(1.0, 0.0), Gap, S(0.0, 0.95)] ++
                 lists:duplicate(25, S(0.0, 0.0))
         )
@@ -327,6 +338,47 @@ firing_path_is_reported_test() ->
         ]
     ),
     ?assertEqual(cluster_wide, verdict(lists:duplicate(30, uniform(0.9)))).
+
+%% rmq0 leads every other node by P2's margin, as under uniform loss when
+%% one node's links happen to stall the most.
+uniform_leader() ->
+    #{
+        rmq0 => #{rmq1 => 1.0, rmq2 => 1.0},
+        rmq1 => #{rmq0 => 1.0, rmq2 => 0.5},
+        rmq2 => #{rmq0 => 1.0, rmq1 => 0.5}
+    }.
+
+stalled_verdict(Stalls) ->
+    Config = #{window => 30, stalls => Stalls},
+    maps:get(verdict, aws_node_health:analyze(Config, lists:duplicate(30, uniform_leader()))).
+
+stalls_between_the_other_nodes_stop_p2_and_p3_test() ->
+    ?assertEqual({suspect, rmq0}, stalled_verdict(#{})),
+    ?assertEqual({suspect, rmq0}, stalled_verdict(#{rmq1 => #{rmq2 => 1}})),
+    ?assertEqual(
+        {suspect, rmq0}, stalled_verdict(#{rmq0 => #{rmq1 => 5}, rmq1 => #{rmq0 => 5}})
+    ),
+    ?assertEqual(
+        {suspect, rmq0}, stalled_verdict(#{rmq1 => #{rmq2 => 1}, rmq2 => #{rmq1 => 1}})
+    ),
+    ?assertEqual(cluster_wide, stalled_verdict(#{rmq2 => #{rmq1 => 2}})),
+    ?assertEqual(cluster_wide, stalled_verdict(#{rmq1 => #{rmq2 => 2}})),
+    ?assertEqual(
+        cluster_wide,
+        stalled_verdict(#{
+            rmq0 => #{rmq1 => 3, rmq2 => 3}, rmq1 => #{rmq0 => 3, rmq2 => 2}, rmq2 => #{rmq0 => 2}
+        })
+    ).
+
+%% A single faulty node on a congested background stalls each direction of its
+%% own links more than the background stalls the others.
+stalls_on_every_link_of_the_suspect_keep_p2_and_p3_test() ->
+    ?assertEqual(
+        {suspect, rmq0},
+        stalled_verdict(#{
+            rmq0 => #{rmq1 => 3, rmq2 => 3}, rmq1 => #{rmq0 => 3, rmq2 => 2}, rmq2 => #{rmq0 => 3}
+        })
+    ).
 
 uniform(P) ->
     #{
@@ -849,7 +901,7 @@ oscillating_fault_replay_test() ->
         replay(aws_node_health_fixtures:oscillating_fault())
     ).
 
-%% Known gaps: rmq0 is named for 6 ticks at the onset of uniform 8% loss, the
+%% Known gaps: rmq0 is named for 8 ticks at the onset of uniform 8% loss, the
 %% faults under background loss are named late and only for part of the fault,
 %% rmq0 is named after its fault has ended, and no uniform loss phase is
 %% published as `cluster_wide`.
@@ -857,7 +909,7 @@ uniform_loss_then_fault_replay_test() ->
     ?assertEqual(
         [
             {baseline, [{clean, 15}]},
-            {uniform_8pct, [{clean, 17}, {?RMQ0, 6}, {clean, 52}]},
+            {uniform_8pct, [{clean, 17}, {?RMQ0, 8}, {clean, 50}]},
             {rmq0_40pct, [{clean, 34}, {?RMQ0, 7}, {clean, 37}]},
             {clear, [{clean, 1}, {?RMQ0, 17}, {clean, 48}]}
         ],
@@ -873,6 +925,60 @@ uniform_loss_then_fault_replay_test() ->
         replay(aws_node_health_fixtures:run3(), 3)
     ).
 
+%% Known gap: under background loss rmq0 is named for 38 of the 57 fault
+%% ticks, and named after its fault has ended in both runs.
+live_batch_fault_replay_test() ->
+    ?assertEqual(
+        [
+            {baseline, [{clean, 28}]},
+            {fault, [{clean, 9}, {?RMQ0, 5}, {clean, 4}, {?RMQ0, 31}, {clean, 6}, {?RMQ0, 2}]},
+            {clear, [{?RMQ0, 16}, {clean, 22}]}
+        ],
+        replay(aws_node_health_fixtures:background_loss_fault())
+    ),
+    ?assertEqual(
+        [
+            {baseline, [{clean, 29}]},
+            {fault, [{clean, 4}, {?RMQ0, 53}]},
+            {clear, [{?RMQ0, 24}, {clean, 11}]}
+        ],
+        replay(aws_node_health_fixtures:pinned_bidir_fault())
+    ).
+
+%% A fault that pins rmq0 at 1.0 from its onset crosses once.
+p1_names_a_node_pinned_since_one_crossing_test() ->
+    S = fun(In) ->
+        #{
+            rmq0 => #{rmq1 => 0.0, rmq2 => 0.0},
+            rmq1 => #{rmq0 => In, rmq2 => 0.0},
+            rmq2 => #{rmq0 => In, rmq1 => 0.0}
+        }
+    end,
+    Gap = #{rmq0 => #{rmq1 => 0.0, rmq2 => 0.0}, rmq1 => #{rmq2 => 0.0}, rmq2 => #{rmq1 => 0.0}},
+    Pinned = fun(N) -> lists:duplicate(N, S(1.0)) ++ lists:duplicate(30 - N, S(0.0)) end,
+    ?assertEqual({suspect, rmq0}, verdict(Pinned(3))),
+    ?assertMatch(
+        #{path := p1, scores := #{rmq0 := #{confidence := 0.5}}},
+        aws_node_health:analyze(#{window => 30}, Pinned(3))
+    ),
+    ?assertEqual(clean, verdict(Pinned(2))),
+    ?assertEqual(clean, verdict([S(1.0), Gap, S(1.0), S(1.0)] ++ lists:duplicate(26, S(0.0)))).
+
+%% A node that flapped once elsewhere in the window does not hide one pinned
+%% since its crossing, whichever name sorts first.
+p1_prefers_the_node_pinned_since_one_crossing_test() ->
+    S = fun(A, B) ->
+        #{
+            rmq0 => #{rmq1 => 0.0, rmq2 => B},
+            rmq1 => #{rmq0 => A, rmq2 => B},
+            rmq2 => #{rmq0 => A, rmq1 => 0.0}
+        }
+    end,
+    W =
+        lists:duplicate(4, S(0.0, 1.0)) ++ lists:duplicate(5, S(0.0, 0.0)) ++
+            [S(0.95, 0.0)] ++ lists:duplicate(20, S(0.0, 0.0)),
+    ?assertEqual({suspect, rmq2}, verdict(W)).
+
 %% P2 needs `extreme_frac` of the window at or above `extreme`.
 p2_extreme_fraction_boundary_test() ->
     Snapshot = fun(P) ->
@@ -885,8 +991,9 @@ p2_extreme_fraction_boundary_test() ->
     W = fun(High) ->
         lists:duplicate(High, Snapshot(0.92)) ++ lists:duplicate(30 - High, Snapshot(0.6))
     end,
-    ?assertEqual(?RMQ0, maps:get(verdict, aws_node_health:analyze(#{}, W(24)))),
-    ?assertEqual(clean, maps:get(verdict, aws_node_health:analyze(#{}, W(23)))).
+    Path = fun(High) -> maps:get(path, aws_node_health:analyze(#{}, W(High))) end,
+    ?assertEqual(p2, Path(24)),
+    ?assertEqual(p1, Path(23)).
 
 %% Score-shape checks: the boolean and confidence must agree with the verdict.
 

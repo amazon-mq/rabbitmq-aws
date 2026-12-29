@@ -41,6 +41,9 @@
     prune_stale_rows/3,
     push_window/3,
     valid_row/1,
+    valid_stall_row/1,
+    note_arrival/5,
+    own_stall_row/4,
     resolve_published/4,
     default_config/0,
     cluster_peers/1
@@ -50,6 +53,9 @@
 -type view() :: #{node() => float()}.
 -type snapshot() :: #{node() => view()}.
 -type rows() :: #{node() => {integer(), view()}}.
+-type stall_rows() :: #{node() => {integer(), #{node() => non_neg_integer()}}}.
+-type arrivals() :: #{node() => {integer(), pos_integer()}}.
+-type stalls() :: #{node() => [{integer(), pos_integer()}]}.
 
 -export_type([view/0]).
 
@@ -92,7 +98,15 @@
     blocked = [] :: [node()],
     %% raw cluster_wide ticks since the held suspect was last the raw suspect for
     %% `confirm_ticks` consecutive ticks
-    deb_cw = 0 :: non_neg_integer()
+    deb_cw = 0 :: non_neg_integer(),
+    stall_ms :: pos_integer(),
+    stall_window_ms :: pos_integer(),
+    %% when each peer's stall counts last arrived and how late they may be, and
+    %% when they arrived late, weighted by how late
+    arrivals = #{} :: arrivals(),
+    stalls = #{} :: stalls(),
+    %% every observer's count of stalls from each of its peers
+    stall_rows = #{} :: stall_rows()
 }).
 
 %%--------------------------------------------------------------------
@@ -214,8 +228,13 @@ init(Config0) ->
         %% `extreme_frac` of half of it in extreme samples and P3 half of it.
         analysis = (maps:get(analysis, Config))#{window => maps:get(window_max, Config)},
         confirm_ticks = maps:get(confirm_ticks, Config),
-        clear_ticks = maps:get(clear_ticks, Config)
+        clear_ticks = maps:get(clear_ticks, Config),
+        stall_ms = maps:get(stall_ms, Config),
+        stall_window_ms = maps:get(stall_window_ms, Config)
     },
+    %% A peer that goes down and comes back would otherwise count its downtime
+    %% as a stall.
+    _ = net_kernel:monitor_nodes(true),
     schedule_tick(Interval),
     {ok, State}.
 
@@ -243,6 +262,25 @@ handle_cast({peer_row, From, Row}, State) when is_atom(From), is_map(Row) ->
             ),
             {noreply, State}
     end;
+%% Stall counts are sent on every tick, whether the sample succeeded or not, so
+%% their arrivals time the link from `From`, judged by `From`'s own interval.
+handle_cast({peer_stalls, From, Row, IntervalMs}, State) when
+    is_atom(From), is_map(Row), is_integer(IntervalMs), IntervalMs > 0
+->
+    case valid_stall_row(Row) of
+        true ->
+            StallRows = (State#state.stall_rows)#{From => {State#state.tick, Row}},
+            {Arrivals, Stalls} = note_arrival(
+                From,
+                erlang:monotonic_time(millisecond),
+                IntervalMs + State#state.stall_ms,
+                State#state.arrivals,
+                State#state.stalls
+            ),
+            {noreply, State#state{stall_rows = StallRows, arrivals = Arrivals, stalls = Stalls}};
+        false ->
+            {noreply, State}
+    end;
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
@@ -250,6 +288,11 @@ handle_info(tick, State0) ->
     State = cycle(State0),
     schedule_tick(State#state.interval_ms),
     {noreply, State};
+handle_info({nodedown, Peer}, State) ->
+    {noreply, State#state{
+        arrivals = maps:remove(Peer, State#state.arrivals),
+        stalls = maps:remove(Peer, State#state.stalls)
+    }};
 handle_info({gossip_unblocked, Peer}, State) ->
     {noreply, State#state{blocked = lists:delete(Peer, State#state.blocked)}};
 handle_info(_Info, State) ->
@@ -267,17 +310,37 @@ cycle(State0) ->
     SampleFun = State0#state.sample_fun,
     Self = State0#state.self_node,
     Members = members(State0#state.peers_fun, State0#state.members),
+    {OwnStalls, Arrivals0, Stalls} = own_stall_row(
+        erlang:monotonic_time(millisecond),
+        State0#state.stall_window_ms,
+        State0#state.arrivals,
+        State0#state.stalls
+    ),
+    %% Stall counts are sent before the sample, which can take up to its
+    %% timeout, so that its duration doesn't add to the gap peers measure.
+    Blocked0 = gossip(
+        Members,
+        Self,
+        [{peer_stalls, Self, OwnStalls, State0#state.interval_ms}],
+        State0#state.blocked
+    ),
     %% A failed sample is neither recorded nor gossiped, so the last good row
     %% ages out through `stale_ticks` instead of being replaced by an empty one.
     {Rows0, Blocked} =
         case SampleFun() of
             Row when is_map(Row) ->
+                %% A peer blocked by this tick's stall counts still gets the row
+                %% once its buffer drains.
+                _ = [
+                    retry_casts(Peer, [{peer_row, Self, Row}], none)
+                 || Peer <- Blocked0 -- State0#state.blocked
+                ],
                 {
                     record_row(State0#state.rows, Self, Row, Tick),
-                    gossip(Members, Self, Row, State0#state.blocked)
+                    gossip(Members, Self, [{peer_row, Self, Row}], Blocked0)
                 };
             _ ->
-                {State0#state.rows, State0#state.blocked}
+                {State0#state.rows, Blocked0}
         end,
     StaleTicks = State0#state.stale_ticks,
     %% Prune stale rows once, then derive this tick's snapshot (observer -> view)
@@ -286,14 +349,23 @@ cycle(State0) ->
     %% back (e.g. after an instance replacement) drop out of state, not just out
     %% of each transient snapshot.
     Rows = prune_stale_rows(member_rows(Members, Self, Rows0), Tick, StaleTicks),
+    {Arrivals, Stalls1} = member_arrivals(Members, Arrivals0, Stalls),
     OwnRow =
         case Rows of
             #{Self := {_, Own}} -> Own;
             #{} -> #{}
         end,
+    %% Stall counts cover the whole stall window, so they are kept that long.
+    StallRows = prune_stale_rows(
+        member_rows(Members, Self, (State0#state.stall_rows)#{Self => {Tick, OwnStalls}}),
+        Tick,
+        max(StaleTicks, ceil_div(State0#state.stall_window_ms, State0#state.interval_ms))
+    ),
     Snapshot = strip_ticks(Rows),
     Window = push_window(State0#state.window, Snapshot, State0#state.window_max),
-    Raw = aws_node_health:analyze(State0#state.analysis, Window),
+    Raw = aws_node_health:analyze(
+        (State0#state.analysis)#{stalls => strip_ticks(StallRows)}, Window
+    ),
     {State1, Published} = debounce(Raw, State0),
     State1#state{
         rows = Rows,
@@ -302,7 +374,10 @@ cycle(State0) ->
         tick = Tick,
         latest = Published,
         members = Members,
-        blocked = Blocked
+        blocked = Blocked,
+        arrivals = Arrivals,
+        stalls = Stalls1,
+        stall_rows = StallRows
     }.
 
 %% Hysteresis. `analyze/2` produces a fresh verdict each tick; that per-tick
@@ -487,27 +562,30 @@ member_rows({ok, Peers}, Self, Rows) ->
 member_rows(error, _Self, Rows) ->
     Rows.
 
-gossip(error, _Self, _Row, Blocked) ->
+member_arrivals({ok, Peers}, Arrivals, Stalls) ->
+    {maps:with(Peers, Arrivals), maps:with(Peers, Stalls)};
+member_arrivals(error, Arrivals, Stalls) ->
+    {Arrivals, Stalls}.
+
+ceil_div(A, B) -> (A + B - 1) div B.
+
+gossip(error, _Self, _Casts, Blocked) ->
     Blocked;
-gossip({ok, Peers}, Self, Row, Blocked0) ->
+gossip({ok, Peers}, Self, Casts, Blocked0) ->
     %% As in `aten_emitter`, a send refused with `nosuspend` because the
-    %% distribution buffer to the peer is full is retried from a separate process
-    %% with a blocking send, so the worker never suspends and the row still
-    %% arrives once the buffer drains. The peer is skipped until that send returns.
-    Msg = {'$gen_cast', {peer_row, Self, Row}},
-    Worker = self(),
+    %% distribution buffer to the peer is full is retried, with the casts after
+    %% it, from a separate process with a blocking send, so the worker never
+    %% suspends and the casts still arrive once the buffer drains. The peer is
+    %% skipped until that send returns. Nodes without stall support drop the
+    %% `peer_stalls` cast.
     lists:foldl(
         fun(Peer, Blocked) ->
-            Dest = {?MODULE, Peer},
-            case erlang:send(Dest, Msg, [noconnect, nosuspend]) of
-                nosuspend ->
-                    _ = spawn_link(fun() ->
-                        _ = erlang:send(Dest, Msg, [noconnect]),
-                        Worker ! {gossip_unblocked, Peer}
-                    end),
-                    [Peer | Blocked];
-                _ ->
-                    Blocked
+            case send_casts({?MODULE, Peer}, Casts) of
+                [] ->
+                    Blocked;
+                Unsent ->
+                    retry_casts(Peer, Unsent, self()),
+                    [Peer | Blocked]
             end
         end,
         Blocked0,
@@ -516,6 +594,25 @@ gossip({ok, Peers}, Self, Row, Blocked0) ->
         %% peer list (which excludes node()) disagrees with self_node.
         [Peer || Peer <- Peers, Peer =/= Self, not lists:member(Peer, Blocked0)]
     ).
+
+%% Sends `Casts` to `Peer` with a blocking send from a separate process, and
+%% then tells `Worker`, if given, that the peer is unblocked.
+retry_casts(Peer, Casts, Worker) ->
+    _ = spawn_link(fun() ->
+        [erlang:send({?MODULE, Peer}, {'$gen_cast', C}, [noconnect]) || C <- Casts],
+        is_pid(Worker) andalso (Worker ! {gossip_unblocked, Peer})
+    end),
+    ok.
+
+%% Sends `Casts` in order until one is refused with `nosuspend`, and returns
+%% that one and the rest.
+send_casts(_Dest, []) ->
+    [];
+send_casts(Dest, [Cast | Rest] = Casts) ->
+    case erlang:send(Dest, {'$gen_cast', Cast}, [noconnect, nosuspend]) of
+        nosuspend -> Casts;
+        _ -> send_casts(Dest, Rest)
+    end.
 
 schedule_tick(IntervalMs) ->
     erlang:send_after(IntervalMs, self(), tick).
@@ -534,7 +631,7 @@ record_row(Rows, Observer, Row, Tick) ->
 %% observer -> view snapshot the scorer consumes. A crashed or partitioned peer
 %% has already fallen out via prune_stale_rows/3, so the surviving observers
 %% carry the signal about it.
--spec strip_ticks(rows()) -> snapshot().
+-spec strip_ticks(#{node() => {integer(), map()}}) -> #{node() => map()}.
 strip_ticks(Rows) ->
     maps:map(fun(_Observer, {_RowTick, Row}) -> Row end, Rows).
 
@@ -542,7 +639,8 @@ strip_ticks(Rows) ->
 %% with every instance replacement (the ip-A-B-C-D hostname is derived from the
 %% private IP), so the persistent state.rows map would otherwise accumulate a
 %% row for every distinct node name ever observed over the broker's lifetime.
--spec prune_stale_rows(rows(), integer(), non_neg_integer()) -> rows().
+-spec prune_stale_rows(#{node() => {integer(), map()}}, integer(), non_neg_integer()) ->
+    #{node() => {integer(), map()}}.
 prune_stale_rows(Rows, Tick, StaleTicks) ->
     maps:filter(
         fun(_Observer, {RowTick, _Row}) -> Tick - RowTick =< StaleTicks end,
@@ -570,6 +668,59 @@ valid_row(Row) ->
         true,
         Row
     ).
+
+-spec valid_stall_row(map()) -> boolean().
+valid_stall_row(Row) ->
+    maps:fold(
+        fun(K, V, Acc) -> Acc andalso is_atom(K) andalso is_integer(V) andalso V >= 0 end,
+        true,
+        Row
+    ).
+
+%% Record an arrival of stall counts from `From`. One that arrives more than
+%% `LateMs` after the previous one marks a stall of the link from `From`,
+%% weighted by how many times `LateMs` it waited.
+-spec note_arrival(node(), integer(), pos_integer(), arrivals(), stalls()) ->
+    {arrivals(), stalls()}.
+note_arrival(From, Now, LateMs, Arrivals, Stalls) ->
+    case Arrivals of
+        #{From := {Prev, _}} when Now - Prev > LateMs ->
+            Stall = {Now, (Now - Prev) div LateMs},
+            {Arrivals#{From => {Now, LateMs}}, Stalls#{From => [Stall | maps:get(From, Stalls, [])]}};
+        #{} ->
+            {Arrivals#{From => {Now, LateMs}}, Stalls}
+    end.
+
+%% This node's weighted count of stalls from each peer within `WindowMs`,
+%% including one that is still going on, with older stall history dropped. A
+%% peer that has sent nothing for longer than `WindowMs`, such as one that runs
+%% a version without stall counts, is dropped from the arrivals and has no
+%% count.
+-spec own_stall_row(integer(), pos_integer(), arrivals(), stalls()) ->
+    {#{node() => non_neg_integer()}, arrivals(), stalls()}.
+own_stall_row(Now, WindowMs, Arrivals0, Stalls0) ->
+    Arrivals = maps:filter(fun(_Peer, {Last, _}) -> Now - Last =< WindowMs end, Arrivals0),
+    Stalls = maps:filtermap(
+        fun(_Peer, Ts) ->
+            case [S || {T, _} = S <- Ts, Now - T =< WindowMs] of
+                [] -> false;
+                Kept -> {true, Kept}
+            end
+        end,
+        Stalls0
+    ),
+    Row = maps:map(
+        fun(Peer, {Last, LateMs}) ->
+            Ongoing =
+                case Now - Last > LateMs of
+                    true -> (Now - Last) div LateMs;
+                    false -> 0
+                end,
+            lists:sum([W || {_, W} <- maps:get(Peer, Stalls, [])]) + Ongoing
+        end,
+        Arrivals
+    ),
+    {Row, Arrivals, Stalls}.
 
 -spec is_probability(term()) -> boolean().
 is_probability(V) ->
