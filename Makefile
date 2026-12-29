@@ -11,9 +11,7 @@ endef
 # aws depends on aten directly (aws_node_health_worker calls aten_sink). ra
 # also declares dep_aten, so keep this pin in sync with rabbitmq/ra's Makefile
 # to avoid a version-set conflict between the two declarations.
-# `make check-dep-versions` fails when another aten release is built.
-ATEN_VSN = 0.6.0
-dep_aten = hex $(ATEN_VSN) aten
+dep_aten = hex 0.6.0 aten
 
 # RabbitMQ v3.13.x falls back to meck's master branch, which no longer exists.
 dep_meck = hex 1.0.0
@@ -77,15 +75,23 @@ TEST_ERLC_OPTS += -DHAVE_OAUTH2_RESOURCE_SERVER=1
 endif
 endif
 
-# A RabbitMQ series that pins one of these dependencies overrides the pins
-# above. Node health thresholds were tuned against `ATEN_VSN`, so another aten
-# release needs node health detection to be checked again.
+# erlang.mk fetches a dependency only once, so the first Makefile that declares
+# it decides the version, and these pins apply only when the plugin is built
+# first. Node health thresholds were tuned against `ATEN_TUNED_VSNS`.
+ATEN_TUNED_VSNS = 0.6.0
 APP_VSN = $(shell sed -n 's/.*{vsn, *"\([^"]*\)"}.*/\1/p' $(DEPS_DIR)/$(1)/ebin/$(1).app 2>/dev/null)
 
 .PHONY: check-dep-versions
 check-dep-versions:
 	$(verbose) printf '%s\n' $(foreach app,aten gun jose,"$(app) $(call APP_VSN,$(app))")
-	$(verbose) if [ "$(call APP_VSN,aten)" != "$(ATEN_VSN)" ]; then \
-		echo "aten '$(call APP_VSN,aten)' is built, but node health was tuned against $(ATEN_VSN)" >&2; \
+	$(verbose) if [ -z "$(call APP_VSN,aten)" ]; then \
+		echo "cannot read $(DEPS_DIR)/aten/ebin/aten.app, run make first" >&2; \
 		exit 1; \
 	fi
+	$(verbose) if [ -z "$(filter $(call APP_VSN,aten),$(ATEN_TUNED_VSNS))" ]; then \
+		echo "aten $(call APP_VSN,aten) is built, but node health was tuned against $(ATEN_TUNED_VSNS)" >&2; \
+		exit 1; \
+	fi
+
+# Also report undefined calls made from behaviour callbacks.
+XREF_IGNORE_CALLBACKS = 0

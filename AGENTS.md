@@ -21,7 +21,7 @@ make EUNIT_MODS=aws_lib_tests eunit  # one EUnit module
 make ct-aws_auth_validate_http       # one Common Test suite
 make dialyze
 make xref
-make check-dep-versions             # print aten, gun and jose versions, fail on another aten
+make check-dep-versions              # print aten, gun and jose versions, fail on another aten
 ```
 
 All Erlang code must pass `erlfmt -c`. Run `erlfmt -w` on every `.erl` and `.hrl` file you edit.
@@ -30,11 +30,11 @@ CI builds and tests against RabbitMQ `v3.13.7`, `v4.2.x`, `v4.3.x`, `v4.4.x` and
 
 ## Dependency pins
 
-The `Makefile` pins `aten`, `gun` and `meck`, but each pin is only a fallback. A RabbitMQ series that pins the same dependency in `rabbitmq-components.mk` overrides it, so the plugin builds against whatever each series ships, for example `gun` `2.1.0` on `v3.13.7` but `2.9.0` on `main`.
+The `Makefile` pins `aten`, `gun` and `meck`, but each pin is only a fallback. erlang.mk fetches a dependency only once, so the first Makefile in the build that declares it decides the version. CI builds `rabbitmq-server` from the top level first, so each series ships its own versions: `make check-dep-versions` printed `gun` `1.3.3` on `v3.13.7`, from `rabbitmq_peer_discovery_etcd`, and `2.9.0` on `main`.
 
-- Check a dependency's API on every series CI covers, not only the pinned version. CI runs `make xref` on each, which catches a removed or renamed function
-- Node health depends on the meaning of `aten`'s failure probabilities, not just its API. The thresholds were tuned against `ATEN_VSN`, and `make check-dep-versions` fails in CI when another `aten` release is built. Before bumping `ATEN_VSN`, check node health detection again with `NODE_HEALTH_TESTING.md`
-- Keep `ATEN_VSN` in step with the `aten` version that `rabbitmq/ra` requires
+- Check a dependency's API on every series CI covers, not only the pinned version. CI runs `make xref` on each, which catches a call to a removed or renamed function
+- Node health depends on the meaning of `aten`'s failure probabilities, not just its API. The thresholds were tuned against the releases in `ATEN_TUNED_VSNS`, and `make check-dep-versions` fails when another `aten` release is built. Check node health detection again with `NODE_HEALTH_TESTING.md` before adding a release to that list
+- `make check-dep-versions` only means something after a top-level `rabbitmq-server` build. Built from this directory first, the plugin fetches its own pinned `aten`
 
 ## Code conventions
 

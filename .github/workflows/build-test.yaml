@@ -74,8 +74,6 @@ jobs:
           sudo aa-teardown || true
           sudo systemctl disable --now apparmor.service || true
       - run: make -C ${{ github.workspace }}/rabbitmq-server/deps/aws
-      - run: make -C ${{ github.workspace }}/rabbitmq-server/deps/aws check-dep-versions
-      - run: make -C ${{ github.workspace }}/rabbitmq-server/deps/aws xref
       # Dialyzer findings depend on the OTP version (library specs change
       # between releases), so run it on a single configuration flagged with
       # dialyze: true in the matrix. Running it across the whole matrix would
@@ -109,6 +107,10 @@ jobs:
         if: matrix.dialyze
         run: make -C ${{ github.workspace }}/rabbitmq-server/deps/aws dialyze
       - run: make -C ${{ github.workspace }}/rabbitmq-server/deps/aws tests
+      - if: ${{ !cancelled() }}
+        run: make -C ${{ github.workspace }}/rabbitmq-server/deps/aws xref
+      - if: ${{ !cancelled() }}
+        run: make -C ${{ github.workspace }}/rabbitmq-server/deps/aws check-dep-versions
       - name: maybe upload CT logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
