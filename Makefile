@@ -16,8 +16,10 @@ dep_aten = hex 0.6.0 aten
 # RabbitMQ v3.13.x falls back to meck's master branch, which no longer exists.
 dep_meck = hex 1.0.0
 
-# RabbitMQ v3.13.x does not pin gun, so erlang.mk falls back to gun's master
-# branch, which does not compile on OTP 26. Later series pin gun themselves.
+# RabbitMQ v3.13.x's rabbitmq-components.mk does not pin gun, so a build that
+# fetches gun from here would otherwise get gun's master branch, which does not
+# compile on OTP 26. A top-level v3.13.x build gets gun 1.3.3 from
+# rabbitmq_peer_discovery_etcd instead. Later series pin gun themselves.
 dep_gun = hex 2.1.0
 
 DEPS = rabbit_common rabbit rabbitmq_management rabbitmq_prometheus gun jose aten
@@ -79,6 +81,7 @@ endif
 # decides the version. `rabbitmq-components.mk`, included above, reassigns any
 # `dep_*` it also declares. Node health thresholds were tuned against
 # `ATEN_TUNED_VSNS`.
+# `dep_aten` must stay a `hex <vsn> aten` pin for the check below.
 ATEN_TUNED_VSNS = 0.6.0
 APP_VSN = $(shell sed -n 's/.*{vsn, *"\([^"]*\)"}.*/\1/p' $(DEPS_DIR)/$(1)/ebin/$(1).app 2>/dev/null)
 
