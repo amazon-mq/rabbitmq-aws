@@ -9,8 +9,8 @@ define PROJECT_ENV
 endef
 
 # aws depends on aten directly (aws_node_health_worker calls aten_sink). ra
-# also declares dep_aten, so keep this pin in sync with rabbitmq/ra's Makefile
-# to avoid a version-set conflict between the two declarations.
+# also declares dep_aten, and whichever is fetched first is used, so keep this
+# pin in step with rabbitmq/ra's.
 dep_aten = hex 0.6.0 aten
 
 # RabbitMQ v3.13.x falls back to meck's master branch, which no longer exists.
@@ -75,9 +75,10 @@ TEST_ERLC_OPTS += -DHAVE_OAUTH2_RESOURCE_SERVER=1
 endif
 endif
 
-# erlang.mk fetches a dependency only once, so the first Makefile that declares
-# it decides the version, and these pins apply only when the plugin is built
-# first. Node health thresholds were tuned against `ATEN_TUNED_VSNS`.
+# erlang.mk fetches a dependency once, and the first `make` that needs it
+# decides the version. `rabbitmq-components.mk`, included above, reassigns any
+# `dep_*` it also declares. Node health thresholds were tuned against
+# `ATEN_TUNED_VSNS`.
 ATEN_TUNED_VSNS = 0.6.0
 APP_VSN = $(shell sed -n 's/.*{vsn, *"\([^"]*\)"}.*/\1/p' $(DEPS_DIR)/$(1)/ebin/$(1).app 2>/dev/null)
 
@@ -85,13 +86,18 @@ APP_VSN = $(shell sed -n 's/.*{vsn, *"\([^"]*\)"}.*/\1/p' $(DEPS_DIR)/$(1)/ebin/
 check-dep-versions:
 	$(verbose) printf '%s\n' $(foreach app,aten gun jose,"$(app) $(call APP_VSN,$(app))")
 	$(verbose) if [ -z "$(call APP_VSN,aten)" ]; then \
-		echo "cannot read $(DEPS_DIR)/aten/ebin/aten.app, run make first" >&2; \
+		echo "cannot read $(DEPS_DIR)/aten/ebin/aten.app, run a top-level make first" >&2; \
 		exit 1; \
 	fi
-	$(verbose) if [ -z "$(filter $(call APP_VSN,aten),$(ATEN_TUNED_VSNS))" ]; then \
+	$(verbose) if [ -z "$(filter $(word 2,$(dep_aten)),$(ATEN_TUNED_VSNS))" ]; then \
+		echo "dep_aten pins $(word 2,$(dep_aten)), but node health was tuned against $(ATEN_TUNED_VSNS)" >&2; \
+		exit 1; \
+	fi
+	$(verbose) if [ "$(words $(call APP_VSN,aten))" != 1 ] || [ -z "$(filter $(call APP_VSN,aten),$(ATEN_TUNED_VSNS))" ]; then \
 		echo "aten $(call APP_VSN,aten) is built, but node health was tuned against $(ATEN_TUNED_VSNS)" >&2; \
 		exit 1; \
 	fi
 
-# Also report undefined calls made from behaviour callbacks.
+# Also report undefined calls made from behaviour callbacks. This applies to
+# every xref check, so `exports_not_used` would list the callbacks.
 XREF_IGNORE_CALLBACKS = 0

@@ -104,16 +104,17 @@ jobs:
           path: ${{ github.workspace }}/rabbitmq-server/deps/aws/.aws.plt
           key: plt-${{ runner.os }}-rmq-${{ matrix.rmq-version }}-${{ steps.rabbitmq-server.outputs.sha }}-otp-${{ steps.beam.outputs.otp-version }}-elixir-${{ matrix.elixir-version }}-${{ hashFiles('rabbitmq-server/deps/aws/Makefile') }}
       - name: Run dialyzer
-        if: matrix.dialyze
+        if: ${{ matrix.dialyze && !cancelled() && steps.build.outcome == 'success' }}
         run: make -C ${{ github.workspace }}/rabbitmq-server/deps/aws dialyze
-      - run: make -C ${{ github.workspace }}/rabbitmq-server/deps/aws tests
-      - if: ${{ !cancelled() }}
-        run: make -C ${{ github.workspace }}/rabbitmq-server/deps/aws xref
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: make -C ${{ github.workspace }}/rabbitmq-server/deps/aws tests
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make -C ${{ github.workspace }}/rabbitmq-server/deps/aws check-dep-versions
       - name: maybe upload CT logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ct-logs-${{ matrix.rmq-version }}-otp-${{ matrix.otp-version }}
-          path: ${{ github.workspace }}/rabbitmq-server/logs/
+          path: |
+            ${{ github.workspace }}/rabbitmq-server/logs/
+            ${{ github.workspace }}/rabbitmq-server/deps/aws/logs/

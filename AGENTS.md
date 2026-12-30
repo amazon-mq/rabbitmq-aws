@@ -30,11 +30,11 @@ CI builds and tests against RabbitMQ `v3.13.7`, `v4.2.x`, `v4.3.x`, `v4.4.x` and
 
 ## Dependency pins
 
-The `Makefile` pins `aten`, `gun` and `meck`, but each pin is only a fallback. erlang.mk fetches a dependency only once, so the first Makefile in the build that declares it decides the version. CI builds `rabbitmq-server` from the top level first, so each series ships its own versions: `make check-dep-versions` printed `gun` `1.3.3` on `v3.13.7`, from `rabbitmq_peer_discovery_etcd`, and `2.9.0` on `main`.
+The `Makefile` pins `aten`, `gun` and `meck`, but a pin doesn't always decide the version. erlang.mk fetches a dependency once, and the first `make` that needs it decides the version. `rabbitmq-components.mk` also reassigns any `dep_*` it declares, as `v4.2.x` and later do for `gun`. CI builds `rabbitmq-server` from the top level first, so the broker's own declarations decide the runtime dependencies: `make check-dep-versions` printed `gun` `1.3.3` on `v3.13.7`, from `rabbitmq_peer_discovery_etcd`, and `2.9.0` on `main`. Test dependencies such as `meck` are only fetched by the plugin's `make tests`, so its `dep_meck` pin is the one `v3.13.7` uses.
 
 - Check a dependency's API on every series CI covers, not only the pinned version. CI runs `make xref` on each, which catches a call to a removed or renamed function
-- Node health depends on the meaning of `aten`'s failure probabilities, not just its API. The thresholds were tuned against the releases in `ATEN_TUNED_VSNS`, and `make check-dep-versions` fails when another `aten` release is built. Check node health detection again with `NODE_HEALTH_TESTING.md` before adding a release to that list
-- `make check-dep-versions` only means something after a top-level `rabbitmq-server` build. Built from this directory first, the plugin fetches its own pinned `aten`
+- Node health depends on the meaning of `aten`'s failure probabilities, not just its API. The thresholds were tuned against the releases in `ATEN_TUNED_VSNS`, and `make check-dep-versions` fails when another `aten` release is built or pinned. Before adding a release to that list, check node health detection again with the in-vivo validation in `NODE_HEALTH_TESTING.md`, since the automated tests don't exercise real `aten` output
+- `make check-dep-versions` reports the `aten` in `deps/aten`, and erlang.mk never fetches an existing dependency again. It matches CI only when `deps/aten` was fetched by a top-level `rabbitmq-server` build
 
 ## Code conventions
 
